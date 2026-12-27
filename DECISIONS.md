@@ -189,3 +189,13 @@ Refusing to stub an unverified write control upholds our strict hardware-verific
 **Revisit if:** A real wire capture of Canon's mobile app (`Canon PRINT`) reveals the exact IVEC/HTTP write sequence behind `<vcn:bininfo_settable/>`.
 
 ---
+
+## 2026-12-27 — Phase 5: Native `BJRaster3` Live Page-Eject Verified on MB5150 FW `4.011`
+**Decided by:** Agent  
+**Chosen:** Add `ESC ( v 01 00 00` (between `ESC ( u` and `ESC ( w`, triggered by `cnb_4700.tbl` `(12, 1001)` key `0x54 == 1`) and unconditional trailing `ESC ( e 02 00 00 01` right before Form Feed (`0x0C`) in `libs/bjraster3/src/wire.rs`, matching `Raster2CanonIJS` (`0x100003998` and `0x100004a94`) byte-for-byte. Keep IVEC+PWG as default in `printmasterd` while exposing native `BJRaster3` cleanly via `--protocol bjraster3` and the Web UI test panel.  
+**Alternatives:** Switch `printmasterd` default from `pwg` to `bjraster3`; drop `bjraster3` live printing.  
+**Why:** Live hardware verification on `10.0.0.208:9100` confirmed that adding `ESC ( v 01 00 00` and trailing `ESC ( e 02 00 00 01` causes our native 600 dpi 1-bit `BJRaster3` stream to load (`DJS=LD`), print (`PID phase=2 -> 3`, `active_page=1`), eject (`DJS=EJ`), and return cleanly to `idle` in 6.1s. Keeping `pwg` as the default preserves factory color calibration and zero-copy CUPS passthrough, while `bjraster3` unlocks direct 600 dpi host-side halftoning (Floyd-Steinberg / Bayer) and 1-bit pigment-K control on demand.  
+**Trade-offs:** Host-side `BJRaster3` uses our analytical pigment CMYK separation (`ColorTuning`) rather than Canon's proprietary encrypted 3D ICC LUTs, so photo color accuracy remains slightly better on IVEC+PWG whereas sharp mono/custom halftoning shines on `BJRaster3`.  
+**Revisit if:** Open-source ICC/CMYK profiling for PGI-2500 pigment inks makes `BJRaster3` photo output match or beat factory IVEC+PWG calibration.
+
+---

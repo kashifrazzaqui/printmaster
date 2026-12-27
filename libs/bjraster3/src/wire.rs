@@ -1,7 +1,8 @@
 //! Complete Canon MAXIFY MB5150 `BJRaster3` wire stream encoder and lossless decoder.
 //!
-//! Emits the exact verified `ESC [ K` + `ESC ( b/d/t/c/p/l/u/w/s/q/$/I/J/L/e/F` + `0x0C` +
-//! `ESC ( b 00` + `ESC @` sequence documented in `docs/protocols/bjraster3.md`.
+//! Emits the exact verified `ESC [ K` + `ESC ( b/d/t/c/p/l/u/v/w/s/q/$/I/J/L/e/F` +
+//! trailing `ESC ( e 02 00 00 01` + `0x0C` + `ESC ( b 00` + `ESC @` sequence documented in
+//! `docs/protocols/bjraster3.md`.
 
 use crate::{
     BAND_HEIGHT, BjChannelSpec, BjMediaType, BjPageGeometry, BjPageMode, BjQuality, BjRasterError,
@@ -169,6 +170,9 @@ pub fn encode_quantized_page(
     emit_esc(out, b'p', &mode.geometry.encode_esc_p_payload());
     emit_esc(out, b'l', &mode.esc_l_payload);
     emit_esc(out, b'u', &[u8::from(mode.duplex)]);
+    // Verified from Raster2CanonIJS (0x100003998) + cnb_4700.tbl (12, 1001) key 0x54 == 1:
+    // MB5150 requires ESC ( v 01 00 00 between ESC ( u and ESC ( w.
+    emit_esc(out, b'v', &[0x00]);
     emit_esc(out, b'w', &[mode.esc_w_byte]);
     emit_esc(out, b's', &[u8::from(is_last_page)]);
     // 1-based page counter wrapping 255 -> 1 (matches sub_100003738).
@@ -253,6 +257,9 @@ pub fn encode_quantized_page(
         }
     }
 
+    // Verified from Raster2CanonIJS (0x100004a94): unconditionally emit ESC ( e 02 00 00 01
+    // immediately before Form Feed (0x0C) so the MB5150 flushes the final raster band and ejects.
+    emit_esc(out, b'e', &[0x00, 0x01]);
     // Form feed (end of page).
     out.push(0x0c);
 
@@ -463,6 +470,14 @@ pub fn decode_job(stream: &[u8]) -> Result<Vec<DecodedBjPage>, BjRasterError> {
             }
             b'u' => {
                 duplex = payload.first().copied().unwrap_or(0) != 0;
+            }
+            b'v' => {
+                if plen != 1 {
+                    return Err(BjRasterError::InvalidWireCommand {
+                        offset: cmd_off,
+                        detail: "ESC ( v must be 1 byte".to_string(),
+                    });
+                }
             }
             b'w' => {
                 esc_w = payload.first().copied();
@@ -710,5 +725,57 @@ mod tests {
         let dec_fine = decode_job(&fine_job.bytes).unwrap();
         assert_eq!(dec_fine.len(), 1);
         assert_eq!(dec_fine[0].planes.planes.len(), 4);
+    }
+
+    #[test]
+    fn should_emit_live_verified_esc_v_and_trailing_esc_e_before_form_feed() {
+        let mode = BjPageMode::resolve(
+            PaperSize::A4,
+            BjMediaType::Plain,
+            BjQuality::Standard,
+            true,
+            false,
+        )
+        .unwrap();
+        let img = RasterImage::solid_white(
+            mode.geometry.area_width_px,
+            mode.geometry.area_height_px,
+            PwgColorSpace::Srgb,
+        )
+        .unwrap();
+        let opts = BjJobOptions::new(
+            PaperSize::A4,
+            BjMediaType::Plain,
+            BjQuality::Standard,
+            true,
+            BjDuplexMode::Off,
+            HalftoneAlgorithm::OrderedBayer8x8,
+        );
+        let job = encode_job(&[img], &opts).unwrap();
+
+        // ESC ( u 01 00 00 followed directly by ESC ( v 01 00 00 and ESC ( w 01 00 00.
+        let expected_uv_w = [
+            0x1b, b'(', b'u', 0x01, 0x00, 0x00, // ESC ( u
+            0x1b, b'(', b'v', 0x01, 0x00, 0x00, // ESC ( v
+            0x1b, b'(', b'w', 0x01, 0x00, 0x00, // ESC ( w
+        ];
+        assert!(
+            job.bytes
+                .windows(expected_uv_w.len())
+                .any(|w| w == expected_uv_w),
+            "stream must emit ESC ( v 01 00 00 between ESC ( u and ESC ( w"
+        );
+
+        // Trailing ESC ( e 02 00 00 01 immediately before 0x0C + ESC ( b 00 + ESC @.
+        let expected_tail = [
+            0x1b, b'(', b'e', 0x02, 0x00, 0x00, 0x01, // trailing ESC ( e 00 01
+            0x0c, // Form Feed
+            0x1b, b'(', b'b', 0x01, 0x00, 0x00, // disable PackBits
+            0x1b, b'@', // reset
+        ];
+        assert!(
+            job.bytes.ends_with(&expected_tail),
+            "stream must end with trailing ESC ( e 00 01 + 0x0C + ESC ( b 00 + ESC @"
+        );
     }
 }

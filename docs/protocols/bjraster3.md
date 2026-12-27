@@ -20,6 +20,7 @@ On the MAXIFY MB5150 (`Tag (12, 1001)` feature `0x48 = 1`), `BJRaster3` binary d
    - `ESC ( p` — Format 2 page dimensions & margins (46 bytes, `len = 0x002e`).
    - `ESC ( l` — media load / cassette source & media byte (3 bytes: `38 <media_l> 00`).
    - `ESC ( u` — duplex mode (`00` simplex, `01` auto-duplex).
+   - `ESC ( v` — page orientation/mode byte (`00`, emitted whenever `cnb_4700.tbl` `(12, 1001)` key `0x54 == 1`, verified required on MB5150).
    - `ESC ( w` — extended media ID (`0x00..0x2b`, matching IVEC `custom-media-type-canon-*` IDs).
    - `ESC ( s` — page continuation flag (`00` more pages follow, `01` final page).
    - `ESC ( q` — 1-based page counter (`01..=FF`, wrapping `0xFF -> 0x01`).
@@ -30,6 +31,7 @@ On the MAXIFY MB5150 (`Tag (12, 1001)` feature `0x48 = 1`), `BJRaster3` binary d
      - Optional `ESC ( e 02 00 <skip_hi> <skip_lo>` — skip `1..=32767` blank 16-line bands.
      - Optional `ESC ( L <n> 00 <planes...>` — select plane order (`"CMYK"` or `"K"`; emitted when active plane set changes).
      - Per active plane: `ESC ( F <len_le:u16> <16 PackBits scanlines>`.
+   - `ESC ( e 02 00 00 01` — unconditional trailing 1-band advance emitted by `Raster2CanonIJS` (`0x100004a94`) right before Form Feed (required for live MB5150 page ejection).
    - `0x0C` — Form Feed (eject / end of page).
 5. **BJRaster3 Job End (`sub_100004b34`):**
    - `1b 28 62 01 00 00` — `ESC ( b` disable PackBits compression.
