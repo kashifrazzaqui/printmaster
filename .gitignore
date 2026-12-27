@@ -1,0 +1,17 @@
+# Rust build artifacts
+/target/
+
+# Reverse-engineering workspace (proprietary binaries, LUTs, packet captures, decompilations)
+/.re/
+*.pcap
+*.pcapng
+*.tbl
+*.ppd
+*.hop
+
+# OS / editor artifacts
+.DS_Store
+*.swp
+*.swo
+.vscode/
+.idea/
