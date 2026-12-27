@@ -39,3 +39,30 @@
 **Revisit if:** Heavy Objective-C runtime analysis in `CanonIJPrinterUtility` or `CanonIJPDE` makes Hopper noticeably faster than Kuna + Ghidra + `otool -ov`.
 
 ---
+
+## 2026-12-27 — Phase 1 Rust Core Dependencies & Sync Transport Model
+**Decided by:** Agent  
+**Chosen:**
+1. **Sync I/O in `libs/transport`** (`std::net` with explicit timeouts + `nusb` blocking wait) rather than coupling core protocol crates to `tokio`.
+2. **USB:** `nusb 0.2` (`Apache-2.0 OR MIT`) over `rusb 0.9` (`MIT`, C `libusb` wrapper).
+3. **Network interfaces:** `if-addrs 0.16` (`MIT OR BSD-3-Clause`) over `network-interface 2.0` (`MIT OR Apache-2.0`).
+4. **XML parsing:** `roxmltree 0.21` (`MIT OR Apache-2.0`) for namespace-aware IVEC response parsing plus a small tested escaping builder for IVEC requests, over `quick-xml 0.43` (`MIT`).
+5. **CLI & Errors & JSON:** `clap 4` (`derive`), `thiserror 2` (libraries), `anyhow 1` (CLI binary), `serde 1` + `serde_json 1` (`--json` output).
+
+**Alternatives:** `tokio`-everywhere async transport; `rusb` (C `libusb`); `network-interface`; `quick-xml` streaming reader/writer; `lexopt` / `argh` minimal CLI parsers.  
+**Why:**
+- Physical printers allow one exclusive job/maintenance session at a time, so synchronous sockets and USB transfers with explicit bounded deadlines keep `libs/transport` simple, deterministic, and runtime-independent (`printmasterd` will offload blocking sessions via `spawn_blocking`).
+- `nusb` is pure Rust, actively maintained (updated Dec 2026), and speaks macOS IOKit / Linux usbfs / Windows WinUSB directly without C `libusb` build/linking issues.
+- `if-addrs` is widely deployed (43M+ downloads) and directly returns IPv4 broadcast addresses needed for BJNP subnet discovery.
+- `roxmltree` handles nested XML namespaces (`ivec:`, `vcn:`, `cijn:`), attributes (`physicalinputbin`), and CDATA blocks (`BSCCe`) ergonomically in zero-unsafe Rust for 1–12 KiB documents.
+- `clap` + `thiserror` + `serde_json` are standard, actively maintained dual-licensed ecosystem crates.
+
+**Trade-offs:**
+- `nusb` is `0.2.x` (pre-1.0), so minor API updates may occur compared to `rusb`'s static `libusb` C bindings.
+- Sync I/O uses one OS thread per active session or discovery sweep rather than multiplexing onto an async reactor.
+- Using `roxmltree` + manual escaping means switching to `quick-xml` if we ever need streaming multi-megabyte XML parsing.
+- `clap` adds compile time compared to `lexopt`.
+
+**Revisit if:** `nusb` hits macOS IOKit Printer Class driver-seize quirks (requiring `libusb` detach behavior), or Phase 4/5 needs native async streaming inside `libs/transport`.
+
+---
