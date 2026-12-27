@@ -3542,15 +3542,23 @@ mod tests {
 
     #[test]
     fn should_use_ivec_jpeg_passthrough_for_simplex_color_and_pwg_sgray_for_mono() {
-        let backend = CanonBackend::new(BackendConfig {
-            printer_ip: None,
-            bjnp_port: 8611,
-            http_port: 80,
-            timeout: Duration::from_secs(2),
-            protocol: WireProtocol::Pwg,
-            halftone: HalftoneAlgorithm::FloydSteinberg,
-            live_mode: false,
-        });
+        let dir = std::env::temp_dir().join(format!(
+            "pm_jpeg_test_{}_{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let backend = CanonBackend::with_data_dir(
+            BackendConfig {
+                printer_ip: None,
+                bjnp_port: 8611,
+                http_port: 80,
+                timeout: Duration::from_secs(2),
+                protocol: WireProtocol::Pwg,
+                halftone: HalftoneAlgorithm::FloydSteinberg,
+                live_mode: false,
+            },
+            dir.clone(),
+        );
 
         // Encode a real 4x4 RGB JPEG in memory via `image`.
         let img = image::RgbImage::from_pixel(4, 4, image::Rgb([10, 120, 220]));
@@ -3596,6 +3604,7 @@ mod tests {
         assert_eq!(res_mono.wire_protocol, "pwg");
         assert_eq!(res_mono.pages_printed, 1);
         assert!(res_mono.wire_bytes > 1800);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

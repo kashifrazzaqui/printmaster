@@ -7,6 +7,7 @@ port := env("PRINTMASTER_PORT", "6310")
 queue := env("PRINTMASTER_QUEUE", "Canon_MB5150_PrintMaster")
 canon_queue := env("CANON_QUEUE", "Canon_MB5100_series")
 protocol := env("PRINTMASTER_PROTOCOL", "pwg")
+codesign_id := env("PRINTMASTER_CODESIGN_ID", "")
 plist_path := env("HOME") / "Library/LaunchAgents/com.printmaster.daemon.plist"
 log_dir := env("HOME") / "Library/Logs/PrintMaster"
 
@@ -27,9 +28,11 @@ default:
     @just --list
 
 # Build and install optimized `printmaster` and `printmasterd` binaries into ~/.cargo/bin
+# Optionally set PRINTMASTER_CODESIGN_ID (e.g. a Developer ID cert) so macOS Local Network approval persists across rebuilds.
 install:
     cargo install --path apps/printmaster-cli --locked
     cargo install --path apps/printmasterd --locked
+    @if [ -n "{{codesign_id}}" ]; then codesign --force --sign "{{codesign_id}}" --identifier com.printmaster.daemon "{{env("HOME")}}/.cargo/bin/printmasterd"; fi
 
 # Uninstall `printmaster` and `printmasterd` from ~/.cargo/bin
 uninstall:
@@ -77,6 +80,10 @@ test-print proto=protocol:
 print-file file proto=protocol *args:
     {{pm}} --host {{host}} print --protocol {{proto}} {{args}} --execute "{{file}}"
 
+# Print a folded saddle-stitch 2-up duplex booklet from image/.pwg files (live)
+booklet *files:
+    {{pm}} --host {{host}} print --protocol pwg --booklet --execute {{files}}
+
 # Scan from flatbed or ADF (source: platen|adf|adf-duplex, format: jpeg|pdf)
 scan out="scan.jpg" source="platen" dpi="300" format="jpeg":
     {{pm}} --host {{host}} scan run --source {{source}} --dpi {{dpi}} --format {{format}} --output "{{out}}" --execute
@@ -84,6 +91,22 @@ scan out="scan.jpg" source="platen" dpi="300" format="jpeg":
 # Scan a stack of double-sided sheets from the single-pass duplex ADF to PDF
 scan-adf out="scan.pdf" dpi="300":
     {{pm}} --host {{host}} scan run --source adf-duplex --dpi {{dpi}} --format pdf --output "{{out}}" --execute
+
+# Smart scan duplex ADF stack: BackgroundReduction + drop blank backs + deskew + offline macOS Vision OCR -> searchable PDF
+scan-ocr out="searchable.pdf" dpi="300":
+    {{pm}} --host {{host}} scan run --source adf-duplex --dpi {{dpi}} --background-reduction --drop-blank --deskew --ocr --merge-pdf "{{out}}" --execute
+
+# 1-Click Photocopy from flatbed or ADF (source: platen|adf|adf-duplex, duplex_out: off|long-edge|short-edge)
+copy source="adf-duplex" duplex_out="long-edge" copies="1":
+    {{pm}} --host {{host}} copy --source {{source}} --duplex-out {{duplex_out}} --copies {{copies}} --mono --drop-blank --deskew --enhance-contrast --execute
+
+# Print a 3 mm CMYK Nozzle Guardian micro-strip via the running daemon (reuses scrap sheet slot 0..9)
+nozzle-strip:
+    curl -sS -X POST "http://127.0.0.1:{{port}}/api/nozzle-guardian/strip" -H "Content-Type: application/json" -d '{"paper_size":"a4","execute":true}'
+
+# Fetch Prometheus / Home Assistant metrics from the running daemon
+metrics:
+    curl -sS "http://127.0.0.1:{{port}}/metrics"
 
 # Preview nozzle check wire frames (safe dry-run)
 nozzle-check-dry:
