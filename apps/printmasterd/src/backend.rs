@@ -26,8 +26,8 @@ use printmaster_ivec::{
 };
 use printmaster_pwg_raster::{
     DuplexRotationPolicy, MediaType, PaperSize, PwgColorSpace, PwgPageHeader, PwgPrintQuality,
-    RasterImage, decode_document, encode_single_page, fit_to_canvas, rotate_180, to_neutral_srgb,
-    to_sgray, to_srgb, validate_media_combination,
+    RasterImage, decode_packbits_plane, encode_single_page, into_fitted, into_rotated_180,
+    into_sgray, into_srgb, reframe_raw_pwg_page, split_pwg_pages, validate_media_combination,
 };
 use printmaster_transport::{
     BjnpClient, DeviceId, JobMetadata, PrinterSession, RAW_TCP_PRINT_PORT, RawTcpSession,
@@ -35,11 +35,15 @@ use printmaster_transport::{
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::net::Ipv4Addr;
-use std::sync::RwLock;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Mutex, RwLock, mpsc};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Maximum scanned pages retained in daemon RAM for preview/download.
 const MAX_STORED_SCAN_PAGES: usize = 32;
+/// Maximum raw JPEG size eligible for direct IVEC `SendData(JPEG)` passthrough (MB5150 advertises 12 MiB).
+const MAX_JPEG_PASSTHROUGH_BYTES: usize = 12 * 1024 * 1024;
+/// Minimum interval between asynchronous early-wake probes triggered by `Create-Job`.
+const EARLY_WAKE_COOLDOWN: Duration = Duration::from_secs(15);
 
 /// Wire print protocol used when forwarding IPP jobs to the Canon MB5150.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -262,6 +266,7 @@ pub struct CanonBackend {
     config: BackendConfig,
     telemetry: RwLock<TelemetrySnapshot>,
     scan_pages: RwLock<(u64, VecDeque<StoredScanPage>)>,
+    last_wake_attempt: Mutex<Option<Instant>>,
 }
 
 impl CanonBackend {
@@ -274,6 +279,7 @@ impl CanonBackend {
             config,
             telemetry: RwLock::new(initial),
             scan_pages: RwLock::new((1, VecDeque::new())),
+            last_wake_attempt: Mutex::new(None),
         }
     }
 
@@ -672,14 +678,7 @@ impl CanonBackend {
         halftone: HalftoneAlgorithm,
         allow_live: bool,
     ) -> Result<JobDispatchResult, String> {
-        let (base_pages, incoming_pwg_duplex) =
-            decode_incoming_document(&req.ticket.document_format, &req.document_data)?;
         let copies = req.ticket.copies.clamp(1, 99) as usize;
-        let mut pages = Vec::with_capacity(base_pages.len() * copies);
-        for _ in 0..copies {
-            pages.extend(base_pages.iter().cloned());
-        }
-        let page_count = pages.len() as u32;
         let paper_size = PaperSize::from_name(&req.ticket.media).map_err(|e| e.to_string())?;
         let mono = matches!(
             req.ticket.color_mode.to_ascii_lowercase().as_str(),
@@ -696,6 +695,13 @@ impl CanonBackend {
 
         match protocol {
             WireProtocol::Bjraster3 => {
+                let (base_pages, _) =
+                    decode_incoming_document(&req.ticket.document_format, &req.document_data)?;
+                let mut pages = Vec::with_capacity(base_pages.len() * copies);
+                for _ in 0..copies {
+                    pages.extend(base_pages.iter().cloned());
+                }
+                let page_count = pages.len() as u32;
                 let media =
                     BjMediaType::from_name(&req.ticket.media_type).map_err(|e| e.to_string())?;
                 let quality = if req.ticket.print_quality >= 5 {
@@ -737,16 +743,6 @@ impl CanonBackend {
                 let (canvas_w, canvas_h) =
                     validate_media_combination(paper_size, media_type, duplex.is_enabled())
                         .map_err(|e| e.to_string())?;
-                // When CUPS already formatted incoming PWG Raster with `*cupsBackSide: Rotated`,
-                // back-side pages are already rotated 180 deg; avoid double-rotating them.
-                let rotation = match duplex {
-                    DuplexMode::LongEdge if !incoming_pwg_duplex => {
-                        DuplexRotationPolicy::CanonIvecOddPages180
-                    }
-                    DuplexMode::Off | DuplexMode::ShortEdge | DuplexMode::LongEdge => {
-                        DuplexRotationPolicy::None
-                    }
-                };
                 let quality_pwg = match req.ticket.print_quality {
                     3 => PwgPrintQuality::Draft,
                     5 => PwgPrintQuality::High,
@@ -756,58 +752,210 @@ impl CanonBackend {
                     5 => PrintQuality::Best,
                     _ => PrintQuality::Normal,
                 };
+                let ivec_cfg = PrintJobConfig {
+                    paper_size: paper_size.pwg_name().to_string(),
+                    paper_type: media_type.pwg_name().to_string(),
+                    borderless: false,
+                    color_mode: if mono {
+                        PrintColorMode::Monochrome
+                    } else {
+                        PrintColorMode::Color
+                    },
+                    duplex,
+                    quality: Some(quality_ivec),
+                };
+
+                // Fast path 1 (live-verified on MB5150 FW 4.011): baseline simplex color JPEG
+                // streams directly via IVEC `SendData(JPEG)` with zero pixel decoding!
+                let is_jpeg_input = req.ticket.document_format.eq_ignore_ascii_case("image/jpeg")
+                    || req.document_data.starts_with(&[0xFF, 0xD8]);
+                if is_jpeg_input
+                    && !mono
+                    && !duplex.is_enabled()
+                    && is_baseline_jpeg_passthrough_eligible(&req.document_data)
+                {
+                    let wire_bytes = req.document_data.len() * copies;
+                    if live_send {
+                        let ip = self.config.printer_ip.ok_or_else(|| {
+                            "live printing enabled but no printer IP is configured".to_string()
+                        })?;
+                        let (mut session, is_sleeping) = self.open_print_session(ip, &meta)?;
+                        stream_ivec_pages(
+                            &mut *session,
+                            is_sleeping,
+                            &meta,
+                            &ivec_cfg,
+                            SendDataFormat::Jpeg,
+                            copies,
+                            |tx| {
+                                for _ in 0..copies {
+                                    if tx.send(Ok(req.document_data.clone())).is_err() {
+                                        break;
+                                    }
+                                }
+                            },
+                        )?;
+                    }
+                    return Ok(JobDispatchResult {
+                        pages_printed: copies as u32,
+                        wire_protocol: "ivec-jpeg".to_string(),
+                        wire_bytes,
+                        dry_run: !live_send,
+                    });
+                }
+
+                // Live-verified on MB5150 FW 4.011: IVEC `SendData(PWGRaster)` accepts 8-bit `sGray`
+                // directly for monochrome jobs (3x less RAM and wire bandwidth, zero quality loss).
+                let target_cs = if mono {
+                    PwgColorSpace::Sgray
+                } else {
+                    PwgColorSpace::Srgb
+                };
                 let header = PwgPageHeader::for_mb5150(
                     paper_size,
                     media_type,
-                    PwgColorSpace::Srgb,
+                    target_cs,
                     quality_pwg,
                     duplex.is_enabled(),
                     matches!(duplex, DuplexMode::ShortEdge),
                 )
                 .map_err(|e| e.to_string())?;
 
-                let mut encoded_pages = Vec::with_capacity(pages.len());
-                let mut total_bytes = 0usize;
-                for (idx, src) in pages.into_iter().enumerate() {
-                    let pnum = (idx + 1) as u32;
-                    let fitted = fit_to_canvas(&src, canvas_w, canvas_h).map_err(|e| e.to_string())?;
-                    let colored = if mono {
-                        to_neutral_srgb(&fitted)
-                    } else {
-                        to_srgb(&fitted)
+                // Fast path 2: zero-copy PWG Raster passthrough + pipelined page-by-page streaming.
+                let is_pwg_input =
+                    req.ticket.document_format.eq_ignore_ascii_case("image/pwg-raster")
+                        || req.document_data.starts_with(b"RaS2");
+                if is_pwg_input {
+                    let raw_pages = split_pwg_pages(&req.document_data)
+                        .map_err(|e| format!("invalid PWG Raster document: {e}"))?;
+                    let incoming_pwg_duplex = raw_pages.iter().any(|p| p.header.duplex);
+                    let rotation = match duplex {
+                        DuplexMode::LongEdge if !incoming_pwg_duplex => {
+                            DuplexRotationPolicy::CanonIvecOddPages180
+                        }
+                        DuplexMode::Off | DuplexMode::ShortEdge | DuplexMode::LongEdge => {
+                            DuplexRotationPolicy::None
+                        }
                     };
-                    let oriented = if rotation.should_rotate_page(pnum) {
-                        rotate_180(&colored)
-                    } else {
-                        colored
+                    let total_pages = raw_pages.len() * copies;
+                    let producer = |tx: mpsc::SyncSender<Result<Vec<u8>, String>>| {
+                        let mut pnum = 0u32;
+                        for _ in 0..copies {
+                            for raw in &raw_pages {
+                                pnum += 1;
+                                let need_rotate = rotation.should_rotate_page(pnum);
+                                let page_res = encode_raw_pwg_page_fast(
+                                    raw,
+                                    &header,
+                                    canvas_w,
+                                    canvas_h,
+                                    mono,
+                                    need_rotate,
+                                );
+                                let is_err = page_res.is_err();
+                                if tx.send(page_res).is_err() || is_err {
+                                    return;
+                                }
+                            }
+                        }
                     };
-                    let pwg = encode_single_page(&header, &oriented.pixels)
-                        .map_err(|e| e.to_string())?;
-                    total_bytes += pwg.len();
-                    encoded_pages.push(pwg);
+
+                    let total_bytes = if live_send {
+                        let ip = self.config.printer_ip.ok_or_else(|| {
+                            "live printing enabled but no printer IP is configured".to_string()
+                        })?;
+                        let (mut session, is_sleeping) = self.open_print_session(ip, &meta)?;
+                        stream_ivec_pages(
+                            &mut *session,
+                            is_sleeping,
+                            &meta,
+                            &ivec_cfg,
+                            SendDataFormat::PwgRaster,
+                            total_pages,
+                            producer,
+                        )?
+                    } else {
+                        drain_encoded_pages_dry_run(producer)?
+                    };
+
+                    return Ok(JobDispatchResult {
+                        pages_printed: total_pages as u32,
+                        wire_protocol: WireProtocol::Pwg.as_str().to_string(),
+                        wire_bytes: total_bytes,
+                        dry_run: !live_send,
+                    });
                 }
 
-                if live_send {
+                // Raster image input (PNG / BMP / non-passthrough JPEG): decode once, reuse across copies,
+                // apply zero-clone transforms, and stream page-by-page.
+                let (base_pages, _) =
+                    decode_incoming_document(&req.ticket.document_format, &req.document_data)?;
+                let rotation = match duplex {
+                    DuplexMode::LongEdge => DuplexRotationPolicy::CanonIvecOddPages180,
+                    DuplexMode::Off | DuplexMode::ShortEdge => DuplexRotationPolicy::None,
+                };
+                let total_pages = base_pages.len() * copies;
+                let producer = |tx: mpsc::SyncSender<Result<Vec<u8>, String>>| {
+                    let mut pnum = 0u32;
+                    if copies == 1 {
+                        for src in base_pages {
+                            pnum += 1;
+                            let need_rotate = rotation.should_rotate_page(pnum);
+                            let page_res = encode_raster_image_for_pwg(
+                                src,
+                                &header,
+                                canvas_w,
+                                canvas_h,
+                                mono,
+                                need_rotate,
+                            );
+                            let is_err = page_res.is_err();
+                            if tx.send(page_res).is_err() || is_err {
+                                return;
+                            }
+                        }
+                    } else {
+                        for _ in 0..copies {
+                            for src in &base_pages {
+                                pnum += 1;
+                                let need_rotate = rotation.should_rotate_page(pnum);
+                                let page_res = encode_raster_image_for_pwg(
+                                    src.clone(),
+                                    &header,
+                                    canvas_w,
+                                    canvas_h,
+                                    mono,
+                                    need_rotate,
+                                );
+                                let is_err = page_res.is_err();
+                                if tx.send(page_res).is_err() || is_err {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                };
+
+                let total_bytes = if live_send {
                     let ip = self.config.printer_ip.ok_or_else(|| {
                         "live printing enabled but no printer IP is configured".to_string()
                     })?;
-                    let ivec_cfg = PrintJobConfig {
-                        paper_size: paper_size.pwg_name().to_string(),
-                        paper_type: media_type.pwg_name().to_string(),
-                        borderless: false,
-                        color_mode: if mono {
-                            PrintColorMode::Monochrome
-                        } else {
-                            PrintColorMode::Color
-                        },
-                        duplex,
-                        quality: Some(quality_ivec),
-                    };
-                    self.send_pwg_live(ip, &meta, &ivec_cfg, &encoded_pages)?;
-                }
+                    let (mut session, is_sleeping) = self.open_print_session(ip, &meta)?;
+                    stream_ivec_pages(
+                        &mut *session,
+                        is_sleeping,
+                        &meta,
+                        &ivec_cfg,
+                        SendDataFormat::PwgRaster,
+                        total_pages,
+                        producer,
+                    )?
+                } else {
+                    drain_encoded_pages_dry_run(producer)?
+                };
 
                 Ok(JobDispatchResult {
-                    pages_printed: page_count,
+                    pages_printed: total_pages as u32,
                     wire_protocol: WireProtocol::Pwg.as_str().to_string(),
                     wire_bytes: total_bytes,
                     dry_run: !live_send,
@@ -888,57 +1036,47 @@ impl CanonBackend {
         Ok(())
     }
 
-    fn send_pwg_live(
-        &self,
-        ip: Ipv4Addr,
-        meta: &IvecJobMetadata,
-        ivec_cfg: &PrintJobConfig,
-        pages: &[Vec<u8>],
-    ) -> Result<(), String> {
-        let (mut session, is_sleeping) = self.open_print_session(ip, meta)?;
-        if is_sleeping {
-            session
-                .write_data(build_power_on("ModeA").as_bytes())
-                .map_err(|e| e.to_string())?;
+    /// Trigger an asynchronous best-effort wake-up (`PowerOn(ModeA)`) when a sleeping printer
+    /// receives `Create-Job`, overlapping mechanical warm-up with CUPS document upload.
+    fn trigger_early_wake_if_sleeping(&self) {
+        if !self.config.live_mode {
+            return;
         }
-        session
-            .write_data(build_start_job("00000001", true, Some(meta)).as_bytes())
-            .map_err(|e| e.to_string())?;
-        let mut active_job_id = "00000001".to_string();
-        if let Ok(raw) = session.read_status() {
-            if let Ok(resp) = parse_operation_response(&String::from_utf8_lossy(&raw)) {
-                if resp.operation == "StartJobResponse" {
-                    resp.ensure_ok().map_err(|e| e.to_string())?;
-                    if let Some(id) = resp.job_id {
-                        active_job_id = id;
-                    }
+        let Some(ip) = self.config.printer_ip else {
+            return;
+        };
+        if let Ok(mut guard) = self.last_wake_attempt.lock() {
+            let now = Instant::now();
+            if let Some(prev) = *guard {
+                if now.duration_since(prev) < EARLY_WAKE_COOLDOWN {
+                    return;
                 }
             }
+            *guard = Some(now);
         }
-        let sjc = build_set_job_configuration(&active_job_id, MismatchMode::None, None)
-            .map_err(|e| e.to_string())?;
-        session.write_data(sjc.as_bytes()).map_err(|e| e.to_string())?;
-        let cfg = build_set_configuration(&active_job_id, ivec_cfg).map_err(|e| e.to_string())?;
-        session.write_data(cfg.as_bytes()).map_err(|e| e.to_string())?;
-        for (idx, pwg) in pages.iter().enumerate() {
-            let has_next = idx + 1 < pages.len();
-            session
-                .write_data(build_set_page_configuration(&active_job_id, has_next).as_bytes())
-                .map_err(|e| e.to_string())?;
-            let hdr = build_send_data(&active_job_id, SendDataFormat::PwgRaster, pwg.len())
-                .map_err(|e| e.to_string())?;
-            session.write_data(hdr.as_bytes()).map_err(|e| e.to_string())?;
-            session.write_data(pwg).map_err(|e| e.to_string())?;
-        }
-        session
-            .write_data(build_end_job(&active_job_id).as_bytes())
-            .map_err(|e| e.to_string())?;
-        session.close().map_err(|e| e.to_string())?;
-        Ok(())
+        let bjnp_port = self.config.bjnp_port;
+        let timeout = self.config.timeout;
+        std::thread::spawn(move || {
+            let client = BjnpClient::with_port(ip, bjnp_port).with_timeout(timeout);
+            let Ok(dev_id) = client.get_device_id() else {
+                return;
+            };
+            if !dev_id.is_sleeping() {
+                return;
+            }
+            if let Ok(mut raw) = RawTcpSession::connect(ip, RAW_TCP_PRINT_PORT, timeout) {
+                let _ = raw.write_data(build_power_on("ModeA").as_bytes());
+                let _ = raw.close_session();
+            }
+        });
     }
 }
 
 impl PrintDispatcher for CanonBackend {
+    fn on_job_created(&self, _job_id: i32) {
+        self.trigger_early_wake_if_sleeping();
+    }
+
     fn dispatch(&self, req: JobDispatchRequest) -> Result<JobDispatchResult, String> {
         // Honour explicit override tags embedded by `POST /api/print/test` if present,
         // otherwise use daemon defaults.
@@ -961,20 +1099,240 @@ impl PrintDispatcher for CanonBackend {
     }
 }
 
+/// Encode a single zero-copy PWG page: passes PackBits bytes straight through untouched when
+/// geometry, color space, and rotation match; otherwise decodes only that page and runs zero-clone
+/// owned transforms + parallel PackBits.
+fn encode_raw_pwg_page_fast(
+    raw: &printmaster_pwg_raster::RawPwgPage<'_>,
+    target_header: &PwgPageHeader,
+    canvas_w: u32,
+    canvas_h: u32,
+    mono: bool,
+    need_rotate: bool,
+) -> Result<Vec<u8>, String> {
+    if raw.header.width == target_header.width
+        && raw.header.height == target_header.height
+        && raw.header.color_space == target_header.color_space
+        && !need_rotate
+    {
+        return reframe_raw_pwg_page(target_header, raw.packbits_data).map_err(|e| e.to_string());
+    }
+    let (pixels, _) = decode_packbits_plane(
+        raw.packbits_data,
+        raw.header.width,
+        raw.header.height,
+        raw.header.color_space.bytes_per_pixel(),
+    )
+    .map_err(|e| format!("invalid PWG PackBits payload: {e}"))?;
+    let img = RasterImage::new(
+        raw.header.width,
+        raw.header.height,
+        raw.header.color_space,
+        pixels,
+    )
+    .map_err(|e| e.to_string())?;
+    encode_raster_image_for_pwg(img, target_header, canvas_w, canvas_h, mono, need_rotate)
+}
+
+/// Apply owned zero-clone fit, color conversion (`sGray` for mono, `sRGB` for color), and optional
+/// 180° flip, then encode to a standalone single-page PWG Raster stream.
+fn encode_raster_image_for_pwg(
+    img: RasterImage,
+    target_header: &PwgPageHeader,
+    canvas_w: u32,
+    canvas_h: u32,
+    mono: bool,
+    need_rotate: bool,
+) -> Result<Vec<u8>, String> {
+    let fitted = into_fitted(img, canvas_w, canvas_h).map_err(|e| e.to_string())?;
+    let colored = if mono {
+        into_sgray(fitted)
+    } else {
+        into_srgb(fitted)
+    };
+    let oriented = if need_rotate {
+        into_rotated_180(colored)
+    } else {
+        colored
+    };
+    encode_single_page(target_header, &oriented.pixels).map_err(|e| e.to_string())
+}
+
+/// Return true if `data` is a well-formed baseline JPEG (`SOF0`, not progressive `SOF2`) within the
+/// MB5150's native 12 MiB hardware limit so it can pass straight through IVEC `SendData(JPEG)`.
+pub(crate) fn is_baseline_jpeg_passthrough_eligible(data: &[u8]) -> bool {
+    if data.len() < 16 || data.len() > MAX_JPEG_PASSTHROUGH_BYTES {
+        return false;
+    }
+    if data[0] != 0xFF || data[1] != 0xD8 {
+        return false;
+    }
+    // Trim trailing zero padding and confirm EOI (0xFF 0xD9) exists near the end.
+    let trimmed_end = data
+        .iter()
+        .rposition(|&b| b != 0)
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    if trimmed_end < 4 || data[trimmed_end - 2] != 0xFF || data[trimmed_end - 1] != 0xD9 {
+        return false;
+    }
+    // Walk JPEG markers until SOS (0xDA) to confirm baseline DCT (0xC0) and reject progressive (0xC2).
+    let mut pos = 2usize;
+    let mut saw_sof0 = false;
+    while pos + 1 < trimmed_end {
+        if data[pos] != 0xFF {
+            return false;
+        }
+        while pos < trimmed_end && data[pos] == 0xFF {
+            pos += 1;
+        }
+        if pos >= trimmed_end {
+            break;
+        }
+        let marker = data[pos];
+        pos += 1;
+        if marker == 0xD9 || marker == 0xDA {
+            break;
+        }
+        if (0xD0..=0xD8).contains(&marker) || marker == 0x01 {
+            continue;
+        }
+        if pos + 2 > trimmed_end {
+            return false;
+        }
+        let seg_len = u16::from_be_bytes([data[pos], data[pos + 1]]) as usize;
+        if seg_len < 2 || pos + seg_len > trimmed_end {
+            return false;
+        }
+        match marker {
+            0xC0 => saw_sof0 = true,
+            0xC1..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF => return false,
+            _ => {}
+        }
+        pos += seg_len;
+    }
+    saw_sof0
+}
+
+/// Pipelined page-by-page IVEC streaming: encodes page `N+1` on a scoped worker thread while
+/// streaming page `N` over `session` with bounded backpressure (`capacity = 2` pages).
+pub(crate) fn stream_ivec_pages<F>(
+    session: &mut dyn PrinterSession,
+    is_sleeping: bool,
+    meta: &IvecJobMetadata,
+    ivec_cfg: &PrintJobConfig,
+    format: SendDataFormat,
+    total_pages: usize,
+    produce: F,
+) -> Result<usize, String>
+where
+    F: FnOnce(mpsc::SyncSender<Result<Vec<u8>, String>>) + Send,
+{
+    if is_sleeping {
+        session
+            .write_data(build_power_on("ModeA").as_bytes())
+            .map_err(|e| e.to_string())?;
+    }
+    session
+        .write_data(build_start_job("00000001", true, Some(meta)).as_bytes())
+        .map_err(|e| e.to_string())?;
+    let mut active_job_id = "00000001".to_string();
+    if let Ok(raw) = session.read_status() {
+        if let Ok(resp) = parse_operation_response(&String::from_utf8_lossy(&raw)) {
+            if resp.operation == "StartJobResponse" {
+                resp.ensure_ok().map_err(|e| e.to_string())?;
+                if let Some(id) = resp.job_id {
+                    active_job_id = id;
+                }
+            }
+        }
+    }
+    let sjc = build_set_job_configuration(&active_job_id, MismatchMode::None, None)
+        .map_err(|e| e.to_string())?;
+    session.write_data(sjc.as_bytes()).map_err(|e| e.to_string())?;
+    let cfg = build_set_configuration(&active_job_id, ivec_cfg).map_err(|e| e.to_string())?;
+    session.write_data(cfg.as_bytes()).map_err(|e| e.to_string())?;
+
+    let mut total_bytes = 0usize;
+    let stream_res: Result<(), String> = std::thread::scope(|scope| {
+        let (tx, rx) = mpsc::sync_channel::<Result<Vec<u8>, String>>(2);
+        scope.spawn(move || produce(tx));
+
+        let mut sent = 0usize;
+        for page_res in rx {
+            let page_bytes = page_res?;
+            sent += 1;
+            let has_next = sent < total_pages;
+            session
+                .write_data(build_set_page_configuration(&active_job_id, has_next).as_bytes())
+                .map_err(|e| e.to_string())?;
+            let hdr = build_send_data(&active_job_id, format, page_bytes.len())
+                .map_err(|e| e.to_string())?;
+            session.write_data(hdr.as_bytes()).map_err(|e| e.to_string())?;
+            session
+                .write_data(&page_bytes)
+                .map_err(|e| e.to_string())?;
+            total_bytes += page_bytes.len();
+        }
+        if sent != total_pages {
+            return Err(format!(
+                "expected {total_pages} pages in stream, produced only {sent}"
+            ));
+        }
+        Ok(())
+    });
+
+    if let Err(err) = stream_res {
+        let _ = session.write_data(build_end_job(&active_job_id).as_bytes());
+        let _ = session.abort();
+        return Err(err);
+    }
+
+    session
+        .write_data(build_end_job(&active_job_id).as_bytes())
+        .map_err(|e| e.to_string())?;
+    Ok(total_bytes)
+}
+
+/// Drain encoded pages one at a time in dry-run mode without retaining all pages in RAM.
+fn drain_encoded_pages_dry_run<F>(produce: F) -> Result<usize, String>
+where
+    F: FnOnce(mpsc::SyncSender<Result<Vec<u8>, String>>) + Send,
+{
+    std::thread::scope(|scope| {
+        let (tx, rx) = mpsc::sync_channel::<Result<Vec<u8>, String>>(2);
+        scope.spawn(move || produce(tx));
+        let mut total = 0usize;
+        for page_res in rx {
+            let bytes = page_res?;
+            total += bytes.len();
+        }
+        Ok(total)
+    })
+}
+
 fn decode_incoming_document(format: &str, data: &[u8]) -> Result<(Vec<RasterImage>, bool), String> {
     if data.is_empty() {
         return Err("document payload is empty".to_string());
     }
     if format.eq_ignore_ascii_case("image/pwg-raster") || data.starts_with(b"RaS2") {
-        let pages = decode_document(data).map_err(|e| format!("invalid PWG Raster document: {e}"))?;
-        let incoming_duplex = pages.iter().any(|p| p.header.duplex);
-        let mut out = Vec::with_capacity(pages.len());
-        for p in pages {
+        let raw_pages =
+            split_pwg_pages(data).map_err(|e| format!("invalid PWG Raster document: {e}"))?;
+        let incoming_duplex = raw_pages.iter().any(|p| p.header.duplex);
+        let mut out = Vec::with_capacity(raw_pages.len());
+        for p in raw_pages {
+            let (pixels, _) = decode_packbits_plane(
+                p.packbits_data,
+                p.header.width,
+                p.header.height,
+                p.header.color_space.bytes_per_pixel(),
+            )
+            .map_err(|e| format!("invalid PWG Raster payload: {e}"))?;
             let img = RasterImage::new(
                 p.header.width,
                 p.header.height,
                 p.header.color_space,
-                p.pixels,
+                pixels,
             )
             .map_err(|e| e.to_string())?;
             out.push(img);
@@ -999,7 +1357,6 @@ fn decode_incoming_document(format: &str, data: &[u8]) -> Result<(Vec<RasterImag
         }
     }
     let img = RasterImage::new(w, h, PwgColorSpace::Srgb, rgb).map_err(|e| e.to_string())?;
-    let _ = to_sgray; // keep import clean when sgray conversion is needed
     Ok((vec![img], false))
 }
 
@@ -1238,5 +1595,203 @@ fn daemon_ivec_meta(title: &str) -> IvecJobMetadata {
         user_name: "printmasterd".to_string(),
         computer_name: "localhost".to_string(),
         job_description: "printmasterd-webui".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use printmaster_ipp_server::JobTicket;
+    use printmaster_transport::TransportError;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    struct GatedMockSession {
+        writes: Vec<Vec<u8>>,
+        page1_written: Arc<AtomicBool>,
+        page2_gate: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    }
+
+    impl PrinterSession for GatedMockSession {
+        fn write_data(&mut self, data: &[u8]) -> Result<(), TransportError> {
+            self.writes.push(data.to_vec());
+            if data == b"PAGE1_PAYLOAD" {
+                self.page1_written.store(true, Ordering::SeqCst);
+                let (lock, cv) = &*self.page2_gate;
+                let mut open = lock.lock().unwrap();
+                *open = true;
+                cv.notify_all();
+            }
+            Ok(())
+        }
+        fn read_status(&mut self) -> Result<Vec<u8>, TransportError> {
+            Ok(Vec::new())
+        }
+        fn abort(&mut self) -> Result<(), TransportError> {
+            Ok(())
+        }
+        fn close(self: Box<Self>) -> Result<(), TransportError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn should_stream_page_1_to_printer_before_page_2_finishes_encoding() {
+        let page1_written = Arc::new(AtomicBool::new(false));
+        let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let mut session = GatedMockSession {
+            writes: Vec::new(),
+            page1_written: Arc::clone(&page1_written),
+            page2_gate: Arc::clone(&gate),
+        };
+        let gate_prod = Arc::clone(&gate);
+        let p1_check = Arc::clone(&page1_written);
+
+        let meta = daemon_ivec_meta("Pipeline Test");
+        let cfg = PrintJobConfig {
+            paper_size: "iso_a4_210x297mm".to_string(),
+            paper_type: "stationery".to_string(),
+            borderless: false,
+            color_mode: PrintColorMode::Monochrome,
+            duplex: DuplexMode::Off,
+            quality: Some(PrintQuality::Normal),
+        };
+
+        let total = stream_ivec_pages(
+            &mut session,
+            false,
+            &meta,
+            &cfg,
+            SendDataFormat::PwgRaster,
+            2,
+            move |tx| {
+                tx.send(Ok(b"PAGE1_PAYLOAD".to_vec())).unwrap();
+                // Wait up to 3s for consumer to actually write page 1 before producing page 2!
+                let (lock, cv) = &*gate_prod;
+                let guard = lock.lock().unwrap();
+                let (guard, _) = cv
+                    .wait_timeout_while(guard, Duration::from_secs(3), |open| !*open)
+                    .unwrap();
+                assert!(
+                    *guard && p1_check.load(Ordering::SeqCst),
+                    "consumer must stream page 1 before producer finishes page 2"
+                );
+                tx.send(Ok(b"PAGE2_PAYLOAD".to_vec())).unwrap();
+            },
+        )
+        .unwrap();
+
+        assert_eq!(total, b"PAGE1_PAYLOAD".len() + b"PAGE2_PAYLOAD".len());
+        let joined: Vec<u8> = session.writes.into_iter().flatten().collect();
+        let text = String::from_utf8_lossy(&joined);
+        assert!(text.contains("<vcn:nextpage>ON</vcn:nextpage>"));
+        assert!(text.contains("<vcn:nextpage>OFF</vcn:nextpage>"));
+        assert!(text.contains("PAGE1_PAYLOAD"));
+        assert!(text.contains("PAGE2_PAYLOAD"));
+        assert!(text.contains("<ivec:operation>EndJob</ivec:operation>"));
+    }
+
+    #[test]
+    fn should_detect_baseline_jpeg_and_reject_progressive_or_truncated_jpegs() {
+        // Minimal valid baseline JPEG markers: SOI + SOF0(len=8) + SOS + EOI.
+        let baseline = [
+            0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x08, 0x08, 0x00, 0x10, 0x00, 0x10, 0x03, 0xFF, 0xDA,
+            0x00, 0x02, 0x00, 0xFF, 0xD9,
+        ];
+        assert!(is_baseline_jpeg_passthrough_eligible(&baseline));
+
+        // Progressive JPEG (SOF2 = 0xFF 0xC2) must NOT pass straight through.
+        let mut progressive = baseline;
+        progressive[3] = 0xC2;
+        assert!(!is_baseline_jpeg_passthrough_eligible(&progressive));
+
+        // Truncated (no EOI) rejected.
+        assert!(!is_baseline_jpeg_passthrough_eligible(&baseline[..baseline.len() - 2]));
+    }
+
+    #[test]
+    fn should_use_ivec_jpeg_passthrough_for_simplex_color_and_pwg_sgray_for_mono() {
+        let backend = CanonBackend::new(BackendConfig {
+            printer_ip: None,
+            bjnp_port: 8611,
+            http_port: 80,
+            timeout: Duration::from_secs(2),
+            protocol: WireProtocol::Pwg,
+            halftone: HalftoneAlgorithm::FloydSteinberg,
+            live_mode: false,
+        });
+
+        // Encode a real 4x4 RGB JPEG in memory via `image`.
+        let img = image::RgbImage::from_pixel(4, 4, image::Rgb([10, 120, 220]));
+        let mut jpeg_buf = Vec::new();
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(
+                &mut std::io::Cursor::new(&mut jpeg_buf),
+                image::ImageFormat::Jpeg,
+            )
+            .unwrap();
+        assert!(is_baseline_jpeg_passthrough_eligible(&jpeg_buf));
+
+        // Simplex color JPEG -> ivec-jpeg zero-decode passthrough!
+        let req_color = JobDispatchRequest {
+            job_id: 1,
+            ticket: JobTicket {
+                document_format: "image/jpeg".to_string(),
+                color_mode: "color".to_string(),
+                sides: "one-sided".to_string(),
+                copies: 2,
+                ..JobTicket::default()
+            },
+            document_data: jpeg_buf.clone(),
+        };
+        let res_color = backend.dispatch(req_color).unwrap();
+        assert_eq!(res_color.wire_protocol, "ivec-jpeg");
+        assert_eq!(res_color.pages_printed, 2);
+        assert_eq!(res_color.wire_bytes, jpeg_buf.len() * 2);
+
+        // Monochrome JPEG -> falls back cleanly to PWG 8-bit sGray!
+        let req_mono = JobDispatchRequest {
+            job_id: 2,
+            ticket: JobTicket {
+                document_format: "image/jpeg".to_string(),
+                color_mode: "monochrome".to_string(),
+                sides: "one-sided".to_string(),
+                media: "iso_a6_105x148mm".to_string(),
+                ..JobTicket::default()
+            },
+            document_data: jpeg_buf,
+        };
+        let res_mono = backend.dispatch(req_mono).unwrap();
+        assert_eq!(res_mono.wire_protocol, "pwg");
+        assert_eq!(res_mono.pages_printed, 1);
+        assert!(res_mono.wire_bytes > 1800);
+    }
+
+    #[test]
+    fn should_passthrough_matching_pwg_sgray_without_reencoding() {
+        let hdr = PwgPageHeader::for_mb5150(
+            PaperSize::A6,
+            MediaType::Plain,
+            PwgColorSpace::Sgray,
+            PwgPrintQuality::Normal,
+            false,
+            false,
+        )
+        .unwrap();
+        let pixels = vec![0xFFu8; (hdr.width as usize) * (hdr.height as usize)];
+        let pwg_in = encode_single_page(&hdr, &pixels).unwrap();
+        let raw_pages = split_pwg_pages(&pwg_in).unwrap();
+        let out = encode_raw_pwg_page_fast(
+            &raw_pages[0],
+            &hdr,
+            hdr.width,
+            hdr.height,
+            true,
+            false,
+        )
+        .unwrap();
+        assert_eq!(out, pwg_in);
     }
 }

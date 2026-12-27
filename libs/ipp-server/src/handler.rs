@@ -833,6 +833,7 @@ impl IppPrinterEngine {
                 );
             }
         };
+        self.dispatcher.on_job_created(record.id);
 
         let code = if ignored.is_empty() {
             status::OK

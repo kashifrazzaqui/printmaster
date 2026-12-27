@@ -221,5 +221,9 @@ pub struct JobDispatchResult {
 
 /// Backend hook invoked by [`crate::IppPrinterEngine`] when a print job is ready to render/send.
 pub trait PrintDispatcher: Send + Sync {
+    /// Optional hook called immediately on IPP `Create-Job` before `Send-Document` uploads finish
+    /// (for example, to asynchronously wake a sleeping printer so warm-up overlaps upload).
+    fn on_job_created(&self, _job_id: i32) {}
+
     fn dispatch(&self, req: JobDispatchRequest) -> Result<JobDispatchResult, String>;
 }

@@ -145,3 +145,19 @@
 **Revisit if:** Another Canon MAXIFY model disables TCP port `9100` (handled automatically by the BJNP fallback) or `BJRaster3` live hardware page output is verified and benchmarked faster than IVEC+PWG.
 
 ---
+
+
+## 2026-12-27 — Lossless Performance Fast Paths: Zero-Copy PWG, 8-Bit `sGray`, Raw `JPEG`, and Pipelined Streaming
+**Decided by:** User  
+**Chosen:**
+1. Enable zero-copy PWG Raster passthrough (`split_pwg_pages` + `reframe_raw_pwg_page`) whenever incoming CUPS PWG geometry, color space, and rotation already match target MB5150 dimensions; fall back to zero-clone owned transforms (`into_fitted`, `into_sgray`, `into_srgb`, `into_rotated_180`) and multi-core `std::thread::scope` PackBits/scaling when transformation is required.
+2. Emit native 8-bit `sGray` (`cupsColorSpace = 18`) for monochrome IVEC `SendData(PWGRaster)` jobs in `printmasterd` (live-verified on MB5150 FW `4.011`: `6,430 B`, `DJS=LD -> PR -> EJ -> idle` in 7s, 3× less RAM and wire bandwidth than Canon `tocnpwg`'s forced 24-bit neutral sRGB).
+3. Pass baseline simplex color `image/jpeg` payloads directly via IVEC `SendData(JPEG)` (live-verified on MB5150 FW `4.011`: `12,252 B`, `DJS=PR -> EJ -> idle` in 3s), falling back cleanly to PWG Raster for progressive JPEGs, monochrome, duplex, or payloads > 12 MiB.
+4. Stream multi-page jobs page-by-page over TCP `9100` with a bounded 2-page channel (`stream_ivec_pages`) so page `N+1` encodes while page `N` transmits, and fire asynchronous `PowerOn(ModeA)` on IPP `Create-Job` if the printer is asleep.
+
+**Alternatives:** Keep full-document decode/clone/re-encode buffering; add `rayon` crate for parallelism; always send 24-bit neutral `sRGB` matching `tocnpwg`.  
+**Why:** Live hardware verification on FW `4.011` confirmed native `sGray` and baseline `JPEG` acceptance; `std::thread::scope` gives multi-core scaling with zero new crate dependencies and bit-for-bit identical PackBits output.  
+**Trade-offs:** Progressive JPEGs or JPEGs needing monochrome/duplex rotation still decode through the fast owned PWG path; `sGray` is validated on MB5150 FW `4.011` (older Canon models could require an override flag if ever targeted).  
+**Revisit if:** Future Canon firmware rejects `sGray` or `SendData(JPEG)` on specific specialty photo paper types.
+
+---

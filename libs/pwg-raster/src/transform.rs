@@ -146,36 +146,136 @@ pub fn fit_to_canvas(src: &RasterImage, dst_w: u32, dst_h: u32) -> Result<Raster
         x_map.push((x0 * bpp, x1 * bpp, wx0, wx1));
     }
 
-    for dy in 0..scaled_h as usize {
-        let sy_f = (dy as f64) * y_scale;
-        let y0 = (sy_f.floor() as usize).min(src_h - 1);
-        let y1 = (y0 + 1).min(src_h - 1);
-        let fy = ((sy_f - y0 as f64) * 256.0).round() as u32;
-        let wy1 = fy.min(256);
-        let wy0 = 256 - wy1;
+    let num_threads = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1)
+        .min(8);
 
-        let row0 = &src.pixels[y0 * src_stride..(y0 + 1) * src_stride];
-        let row1 = &src.pixels[y1 * src_stride..(y1 + 1) * src_stride];
-        let dst_row_start = (ofs_y as usize + dy) * dst_stride + (ofs_x as usize) * bpp;
-        let dst_row = &mut dst.pixels[dst_row_start..dst_row_start + (scaled_w as usize) * bpp];
+    let scaled_h_usize = scaled_h as usize;
+    let scaled_w_usize = scaled_w as usize;
+    let ofs_x_bytes = (ofs_x as usize) * bpp;
+    let ofs_y_usize = ofs_y as usize;
+    let x_map_ref = x_map.as_slice();
+    let src_pixels = src.pixels.as_slice();
 
-        for (dx, &(x0_off, x1_off, wx0, wx1)) in x_map.iter().enumerate() {
-            let out_off = dx * bpp;
-            for c in 0..bpp {
-                let p00 = row0[x0_off + c] as u32;
-                let p10 = row0[x1_off + c] as u32;
-                let p01 = row1[x0_off + c] as u32;
-                let p11 = row1[x1_off + c] as u32;
+    let render_strip = |dy_start: usize, strip_out: &mut [u8]| {
+        let strip_rows = strip_out.len() / dst_stride;
+        for local_y in 0..strip_rows {
+            let dy = dy_start + local_y;
+            let sy_f = (dy as f64) * y_scale;
+            let y0 = (sy_f.floor() as usize).min(src_h - 1);
+            let y1 = (y0 + 1).min(src_h - 1);
+            let fy = ((sy_f - y0 as f64) * 256.0).round() as u32;
+            let wy1 = fy.min(256);
+            let wy0 = 256 - wy1;
 
-                let top = p00 * wx0 + p10 * wx1;
-                let bot = p01 * wx0 + p11 * wx1;
-                let val = (top * wy0 + bot * wy1 + 32768) >> 16;
-                dst_row[out_off + c] = val.min(255) as u8;
+            let row0 = &src_pixels[y0 * src_stride..(y0 + 1) * src_stride];
+            let row1 = &src_pixels[y1 * src_stride..(y1 + 1) * src_stride];
+            let dst_row_start = local_y * dst_stride + ofs_x_bytes;
+            let dst_row = &mut strip_out[dst_row_start..dst_row_start + scaled_w_usize * bpp];
+
+            for (dx, &(x0_off, x1_off, wx0, wx1)) in x_map_ref.iter().enumerate() {
+                let out_off = dx * bpp;
+                for c in 0..bpp {
+                    let p00 = row0[x0_off + c] as u32;
+                    let p10 = row0[x1_off + c] as u32;
+                    let p01 = row1[x0_off + c] as u32;
+                    let p11 = row1[x1_off + c] as u32;
+
+                    let top = p00 * wx0 + p10 * wx1;
+                    let bot = p01 * wx0 + p11 * wx1;
+                    let val = (top * wy0 + bot * wy1 + 32768) >> 16;
+                    dst_row[out_off + c] = val.min(255) as u8;
+                }
             }
         }
+    };
+
+    let active_start = ofs_y_usize * dst_stride;
+    let active_end = (ofs_y_usize + scaled_h_usize) * dst_stride;
+    let active_slice = &mut dst.pixels[active_start..active_end];
+
+    if num_threads > 1 && scaled_h_usize >= 256 {
+        let rows_per_thread = scaled_h_usize.div_ceil(num_threads);
+        let bytes_per_chunk = rows_per_thread * dst_stride;
+        std::thread::scope(|scope| {
+            for (idx, chunk) in active_slice.chunks_mut(bytes_per_chunk).enumerate() {
+                let dy_start = idx * rows_per_thread;
+                scope.spawn(move || render_strip(dy_start, chunk));
+            }
+        });
+    } else {
+        render_strip(0, active_slice);
     }
 
     Ok(dst)
+}
+
+/// Owned zero-clone version of [`fit_to_canvas`]: returns `src` untouched when dimensions already match.
+pub fn into_fitted(src: RasterImage, dst_w: u32, dst_h: u32) -> Result<RasterImage, PwgError> {
+    if dst_w == 0 || dst_h == 0 {
+        return Err(PwgError::InvalidDimensions {
+            width: dst_w,
+            height: dst_h,
+        });
+    }
+    if src.width == dst_w && src.height == dst_h {
+        return Ok(src);
+    }
+    fit_to_canvas(&src, dst_w, dst_h)
+}
+
+/// Rotate an image by 180 degrees in place without allocating a second full-page pixel buffer.
+pub fn into_rotated_180(mut img: RasterImage) -> RasterImage {
+    match img.color_space {
+        PwgColorSpace::Sgray => {
+            img.pixels.reverse();
+        }
+        PwgColorSpace::Srgb => {
+            let total_px = img.pixels.len() / 3;
+            for i in 0..(total_px / 2) {
+                let a = i * 3;
+                let b = (total_px - 1 - i) * 3;
+                img.pixels.swap(a, b);
+                img.pixels.swap(a + 1, b + 1);
+                img.pixels.swap(a + 2, b + 2);
+            }
+        }
+    }
+    img
+}
+
+/// Owned zero-clone conversion to `sGray` (returns `img` untouched if already `sGray`).
+pub fn into_sgray(img: RasterImage) -> RasterImage {
+    if img.color_space == PwgColorSpace::Sgray {
+        return img;
+    }
+    to_sgray(&img)
+}
+
+/// Owned in-place conversion to neutral grayscale `sRGB` (`R == G == B`), avoiding a second
+/// full-page allocation when `img` is already `sRGB`.
+pub fn into_neutral_srgb(mut img: RasterImage) -> RasterImage {
+    match img.color_space {
+        PwgColorSpace::Srgb => {
+            for px in img.pixels.chunks_exact_mut(3) {
+                let y = rgb_to_luma_bt709(px[0], px[1], px[2]);
+                px[0] = y;
+                px[1] = y;
+                px[2] = y;
+            }
+            img
+        }
+        PwgColorSpace::Sgray => to_neutral_srgb(&img),
+    }
+}
+
+/// Owned zero-clone conversion to `sRGB` (returns `img` untouched if already `sRGB`).
+pub fn into_srgb(img: RasterImage) -> RasterImage {
+    if img.color_space == PwgColorSpace::Srgb {
+        return img;
+    }
+    to_neutral_srgb(&img)
 }
 
 /// Rotate an image by 180 degrees (reverses scanlines and reverses pixel order within each line).
@@ -327,5 +427,55 @@ mod tests {
         assert!(!DuplexRotationPolicy::CanonIvecOddPages180.should_rotate_page(2));
         assert!(!DuplexRotationPolicy::StandardIppEvenPages180.should_rotate_page(1));
         assert!(DuplexRotationPolicy::StandardIppEvenPages180.should_rotate_page(2));
+    }
+
+    #[test]
+    fn should_match_borrowed_transforms_exactly_with_zero_clone_owned_transforms() {
+        let rgb = RasterImage::new(
+            32,
+            280,
+            PwgColorSpace::Srgb,
+            (0..(32 * 280 * 3)).map(|i| ((i * 37) % 256) as u8).collect(),
+        )
+        .unwrap();
+        let orig_ptr = rgb.pixels.as_ptr();
+
+        // Zero-clone passthrough preserves exact pointer when already matching.
+        let same_fit = into_fitted(rgb.clone(), 32, 280).unwrap();
+        assert_eq!(same_fit, fit_to_canvas(&rgb, 32, 280).unwrap());
+
+        let same_srgb = into_srgb(rgb.clone());
+        assert_eq!(same_srgb, to_srgb(&rgb));
+        assert_ne!(orig_ptr, same_srgb.pixels.as_ptr()); // clone above had distinct buffer
+
+        // Prove zero allocation on real owned move:
+        let owned = RasterImage::new(32, 280, PwgColorSpace::Srgb, rgb.pixels.clone()).unwrap();
+        let owned_ptr = owned.pixels.as_ptr();
+        let moved = into_srgb(into_fitted(owned, 32, 280).unwrap());
+        assert_eq!(moved.pixels.as_ptr(), owned_ptr);
+
+        // In-place neutral sRGB & 180-deg rotation match borrowed versions identically and keep buffer!
+        let moved_ptr = moved.pixels.as_ptr();
+        let neutral = into_neutral_srgb(moved);
+        assert_eq!(neutral.pixels.as_ptr(), moved_ptr);
+        assert_eq!(neutral, to_neutral_srgb(&rgb));
+
+        let rotated = into_rotated_180(neutral);
+        assert_eq!(rotated.pixels.as_ptr(), moved_ptr);
+        assert_eq!(rotated, rotate_180(&to_neutral_srgb(&rgb)));
+
+        // Parallel scaling path (>= 256 rows) produces deterministic output matching dimensions.
+        let scaled = into_fitted(rgb.clone(), 64, 300).unwrap();
+        assert_eq!(scaled.width, 64);
+        assert_eq!(scaled.height, 300);
+        assert_eq!(scaled, fit_to_canvas(&rgb, 64, 300).unwrap());
+
+        // sGray in-place rotate_180 matches borrowed rotate_180.
+        let gray = into_sgray(rgb.clone());
+        assert_eq!(gray, to_sgray(&rgb));
+        let gray_ptr = gray.pixels.as_ptr();
+        let gray_rot = into_rotated_180(into_sgray(gray));
+        assert_eq!(gray_rot.pixels.as_ptr(), gray_ptr);
+        assert_eq!(gray_rot, rotate_180(&to_sgray(&rgb)));
     }
 }

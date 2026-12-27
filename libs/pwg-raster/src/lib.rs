@@ -20,11 +20,12 @@ pub use media::{
     MB5150_PWG_DPI, MarginsHundredthsMm, MediaType, PaperSize, validate_media_combination,
 };
 pub use packbits::{
-    PwgPage, decode_document, decode_packbits_plane, encode_document, encode_packbits_plane,
-    encode_single_page,
+    PwgPage, RawPwgPage, decode_document, decode_packbits_plane, encode_document,
+    encode_packbits_plane, encode_single_page, reframe_raw_pwg_page, scan_packbits_plane_len,
+    split_pwg_pages,
 };
 pub use test_page::render_test_page;
 pub use transform::{
-    DuplexRotationPolicy, RasterImage, fit_to_canvas, rotate_180, to_neutral_srgb, to_sgray,
-    to_srgb,
+    DuplexRotationPolicy, RasterImage, fit_to_canvas, into_fitted, into_neutral_srgb,
+    into_rotated_180, into_sgray, into_srgb, rotate_180, to_neutral_srgb, to_sgray, to_srgb,
 };
