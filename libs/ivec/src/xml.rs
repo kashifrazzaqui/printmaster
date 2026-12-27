@@ -156,6 +156,234 @@ pub fn build_end_job(job_id: &str) -> String {
     )
 }
 
+/// IVEC `SendData` payload format (`<ivec:format>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SendDataFormat {
+    /// PWG Raster v2 single-page stream (`PWGRaster`).
+    PwgRaster,
+    /// Raw JPEG image (`JPEG`).
+    Jpeg,
+    /// Canon JPEG page stream (`JPEGPAGE`).
+    JpegPage,
+}
+
+impl SendDataFormat {
+    /// Wire `<ivec:format>` token.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PwgRaster => "PWGRaster",
+            Self::Jpeg => "JPEG",
+            Self::JpegPage => "JPEGPAGE",
+        }
+    }
+}
+
+/// IVEC `<ivec:printcolormode>` setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrintColorMode {
+    Color,
+    Monochrome,
+}
+
+impl PrintColorMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Color => "color",
+            Self::Monochrome => "monochrome",
+        }
+    }
+}
+
+/// IVEC `<ivec:duplexprint>` + `<ivec:stapleside>` setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DuplexMode {
+    Off,
+    LongEdge,
+    ShortEdge,
+}
+
+impl DuplexMode {
+    /// Whether duplex printing is enabled.
+    pub const fn is_enabled(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    /// Optional `<ivec:stapleside>` token (`None` when simplex).
+    pub const fn staple_side(self) -> Option<&'static str> {
+        match self {
+            Self::Off => None,
+            Self::LongEdge => Some("longside"),
+            Self::ShortEdge => Some("shortside"),
+        }
+    }
+}
+
+/// IVEC `<ivec:printquality>` setting (`auto`, `normal`, `best` on MB5150).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrintQuality {
+    Auto,
+    Normal,
+    Best,
+}
+
+impl PrintQuality {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Normal => "normal",
+            Self::Best => "best",
+        }
+    }
+}
+
+/// IVEC `SetJobConfiguration` `<ivec:mismatch_mode>` setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MismatchMode {
+    None,
+    Auto,
+}
+
+impl MismatchMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Auto => "auto",
+        }
+    }
+}
+
+/// Configuration sent in IVEC `SetConfiguration(servicetype="print")`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrintJobConfig {
+    /// PWG paper size token (e.g. `"iso_a4_210x297mm"`).
+    pub paper_size: String,
+    /// IVEC paper type token (e.g. `"stationery"`).
+    pub paper_type: String,
+    /// Borderless flag (`false` -> `"OFF"`, required on MB5150).
+    pub borderless: bool,
+    /// Color or monochrome print mode.
+    pub color_mode: PrintColorMode,
+    /// Simplex or auto-duplex binding edge.
+    pub duplex: DuplexMode,
+    /// Optional `<ivec:printquality>` token (`auto`, `normal`, `best`).
+    pub quality: Option<PrintQuality>,
+}
+
+/// Build an IVEC `SetJobConfiguration` XML request (`CLSS_MakeCommand_SetJobConfiguration`).
+///
+/// If `datetime_yyyymmddhhmmss` is supplied, it must be 14 ASCII digits (`YYYYMMDDHHMMSS`).
+pub fn build_set_job_configuration(
+    job_id: &str,
+    mismatch_mode: MismatchMode,
+    datetime_yyyymmddhhmmss: Option<&str>,
+) -> Result<String, IvecError> {
+    if job_id.trim().is_empty() {
+        return Err(IvecError::InvalidParameter(
+            "job_id must not be empty".to_string(),
+        ));
+    }
+    let dt_tag = match datetime_yyyymmddhhmmss {
+        Some(dt) => {
+            if dt.len() != 14 || !dt.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(IvecError::InvalidParameter(format!(
+                    "datetime must be 14 ASCII digits (YYYYMMDDHHMMSS), got {dt:?}"
+                )));
+            }
+            format!("<ivec:datetime>{dt}</ivec:datetime>")
+        }
+        None => String::new(),
+    };
+    Ok(format!(
+        "<?xml version=\"1.0\" encoding=\"utf-8\" ?><cmd xmlns:ivec=\"{NS_IVEC}\"><ivec:contents><ivec:operation>SetJobConfiguration</ivec:operation><ivec:param_set servicetype=\"print\"><ivec:jobID>{}</ivec:jobID><ivec:mismatch_mode>{}</ivec:mismatch_mode>{dt_tag}</ivec:param_set></ivec:contents></cmd>",
+        escape_xml_text(job_id),
+        mismatch_mode.as_str(),
+    ))
+}
+
+/// Build an IVEC `SetConfiguration(servicetype="print")` XML request (`CLSS_MakeCommand_SetConfigurationNS`).
+pub fn build_set_configuration(job_id: &str, cfg: &PrintJobConfig) -> Result<String, IvecError> {
+    if job_id.trim().is_empty() {
+        return Err(IvecError::InvalidParameter(
+            "job_id must not be empty".to_string(),
+        ));
+    }
+    if cfg.paper_size.trim().is_empty() {
+        return Err(IvecError::InvalidParameter(
+            "paper_size must not be empty".to_string(),
+        ));
+    }
+    if cfg.paper_type.trim().is_empty() {
+        return Err(IvecError::InvalidParameter(
+            "paper_type must not be empty".to_string(),
+        ));
+    }
+
+    let borderless = if cfg.borderless { "ON" } else { "OFF" };
+    let duplex_flag = if cfg.duplex.is_enabled() { "ON" } else { "OFF" };
+    let staple_tag = match cfg.duplex.staple_side() {
+        Some(side) => format!("<ivec:stapleside>{side}</ivec:stapleside>"),
+        None => String::new(),
+    };
+    let quality_tag = match cfg.quality {
+        Some(q) => format!("<ivec:printquality>{}</ivec:printquality>", q.as_str()),
+        None => String::new(),
+    };
+
+    Ok(format!(
+        "<?xml version=\"1.0\" encoding=\"utf-8\" ?><cmd xmlns:ivec=\"{NS_IVEC}\"><ivec:contents><ivec:operation>SetConfiguration</ivec:operation><ivec:param_set servicetype=\"print\"><ivec:jobID>{}</ivec:jobID><ivec:papersize>{}</ivec:papersize><ivec:papertype>{}</ivec:papertype><ivec:borderlessprint>{borderless}</ivec:borderlessprint><ivec:printcolormode>{}</ivec:printcolormode><ivec:duplexprint>{duplex_flag}</ivec:duplexprint>{staple_tag}{quality_tag}</ivec:param_set></ivec:contents></cmd>",
+        escape_xml_text(job_id),
+        escape_xml_text(&cfg.paper_size),
+        escape_xml_text(&cfg.paper_type),
+        cfg.color_mode.as_str(),
+    ))
+}
+
+/// Build an IVEC `VendorCmd` `SetPageConfiguration` request (`CLSS_MakeCommand_SetPageConfiguration2`).
+pub fn build_set_page_configuration(job_id: &str, has_next_page: bool) -> String {
+    let next = if has_next_page { "ON" } else { "OFF" };
+    format!(
+        "<?xml version=\"1.0\" encoding=\"utf-8\" ?><cmd xmlns:ivec=\"{NS_IVEC}\" xmlns:vcn=\"{NS_VCN}\"><ivec:contents><ivec:operation>VendorCmd</ivec:operation><ivec:param_set servicetype=\"print\"><ivec:jobID>{}</ivec:jobID><vcn:ijoperation>SetPageConfiguration</vcn:ijoperation><vcn:nextpage>{next}</vcn:nextpage></ivec:param_set></ivec:contents></cmd>",
+        escape_xml_text(job_id),
+    )
+}
+
+/// Build an IVEC `SendData` request (`CLSS_MakeCommand_SendDataPWGRaster` / `sub_cc30`).
+pub fn build_send_data(
+    job_id: &str,
+    format: SendDataFormat,
+    data_size: usize,
+) -> Result<String, IvecError> {
+    if job_id.trim().is_empty() {
+        return Err(IvecError::InvalidParameter(
+            "job_id must not be empty".to_string(),
+        ));
+    }
+    if data_size == 0 {
+        return Err(IvecError::InvalidParameter(
+            "SendData datasize must be greater than zero".to_string(),
+        ));
+    }
+    Ok(format!(
+        "<?xml version=\"1.0\" encoding=\"utf-8\" ?><cmd xmlns:ivec=\"{NS_IVEC}\"><ivec:contents><ivec:operation>SendData</ivec:operation><ivec:param_set servicetype=\"print\"><ivec:jobID>{}</ivec:jobID><ivec:format>{}</ivec:format><ivec:datasize>{data_size}</ivec:datasize></ivec:param_set></ivec:contents></cmd>",
+        escape_xml_text(job_id),
+        format.as_str(),
+    ))
+}
+
+/// Build an IVEC `CancelJob` XML request (`CLSS_MakeCommand_CancelJob`).
+pub fn build_cancel_job(service: ServiceType, job_id: &str) -> String {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"utf-8\" ?><cmd xmlns:ivec=\"{NS_IVEC}\"><ivec:contents><ivec:operation>CancelJob</ivec:operation><ivec:param_set servicetype=\"{}\"><ivec:jobID>{}</ivec:jobID></ivec:param_set></ivec:contents></cmd>",
+        service.as_str(),
+        escape_xml_text(job_id),
+    )
+}
+
 /// Build an IVEC `VendorCmd` `ModeShift` (`ijmode="1"`) request to enter BJL/BJRaster3 mode.
 pub fn build_mode_shift_enter(job_id: &str) -> String {
     format!(
@@ -311,5 +539,86 @@ mod tests {
             parsed_ng.ensure_ok(),
             Err(IvecError::CommandRejected { .. })
         ));
+    }
+
+    #[test]
+    fn should_match_canon_cnijfilter2_print_job_xml_templates() {
+        let sjc = build_set_job_configuration("00000002", MismatchMode::None, None).unwrap();
+        assert_eq!(
+            sjc,
+            "<?xml version=\"1.0\" encoding=\"utf-8\" ?><cmd xmlns:ivec=\"http://www.canon.com/ns/cmd/2008/07/common/\"><ivec:contents><ivec:operation>SetJobConfiguration</ivec:operation><ivec:param_set servicetype=\"print\"><ivec:jobID>00000002</ivec:jobID><ivec:mismatch_mode>none</ivec:mismatch_mode></ivec:param_set></ivec:contents></cmd>"
+        );
+
+        let sjc_dt =
+            build_set_job_configuration("00000002", MismatchMode::None, Some("20261227143000"))
+                .unwrap();
+        assert!(sjc_dt.contains("<ivec:datetime>20261227143000</ivec:datetime>"));
+        assert!(
+            build_set_job_configuration("00000002", MismatchMode::None, Some("2026-12-27"))
+                .is_err()
+        );
+
+        // Simplex SetConfiguration (no stapleside).
+        let simplex_cfg = PrintJobConfig {
+            paper_size: "iso_a4_210x297mm".to_string(),
+            paper_type: "stationery".to_string(),
+            borderless: false,
+            color_mode: PrintColorMode::Color,
+            duplex: DuplexMode::Off,
+            quality: None,
+        };
+        assert_eq!(
+            build_set_configuration("00000001", &simplex_cfg).unwrap(),
+            "<?xml version=\"1.0\" encoding=\"utf-8\" ?><cmd xmlns:ivec=\"http://www.canon.com/ns/cmd/2008/07/common/\"><ivec:contents><ivec:operation>SetConfiguration</ivec:operation><ivec:param_set servicetype=\"print\"><ivec:jobID>00000001</ivec:jobID><ivec:papersize>iso_a4_210x297mm</ivec:papersize><ivec:papertype>stationery</ivec:papertype><ivec:borderlessprint>OFF</ivec:borderlessprint><ivec:printcolormode>color</ivec:printcolormode><ivec:duplexprint>OFF</ivec:duplexprint></ivec:param_set></ivec:contents></cmd>"
+        );
+
+        // Duplex long-edge SetConfiguration with printquality=best.
+        let duplex_cfg = PrintJobConfig {
+            paper_size: "iso_a4_210x297mm".to_string(),
+            paper_type: "stationery".to_string(),
+            borderless: false,
+            color_mode: PrintColorMode::Monochrome,
+            duplex: DuplexMode::LongEdge,
+            quality: Some(PrintQuality::Best),
+        };
+        assert_eq!(
+            build_set_configuration("00000001", &duplex_cfg).unwrap(),
+            "<?xml version=\"1.0\" encoding=\"utf-8\" ?><cmd xmlns:ivec=\"http://www.canon.com/ns/cmd/2008/07/common/\"><ivec:contents><ivec:operation>SetConfiguration</ivec:operation><ivec:param_set servicetype=\"print\"><ivec:jobID>00000001</ivec:jobID><ivec:papersize>iso_a4_210x297mm</ivec:papersize><ivec:papertype>stationery</ivec:papertype><ivec:borderlessprint>OFF</ivec:borderlessprint><ivec:printcolormode>monochrome</ivec:printcolormode><ivec:duplexprint>ON</ivec:duplexprint><ivec:stapleside>longside</ivec:stapleside><ivec:printquality>best</ivec:printquality></ivec:param_set></ivec:contents></cmd>"
+        );
+
+        // SetPageConfiguration ON / OFF.
+        assert_eq!(
+            build_set_page_configuration("00000001", true),
+            "<?xml version=\"1.0\" encoding=\"utf-8\" ?><cmd xmlns:ivec=\"http://www.canon.com/ns/cmd/2008/07/common/\" xmlns:vcn=\"http://www.canon.com/ns/cmd/2008/07/canon/\"><ivec:contents><ivec:operation>VendorCmd</ivec:operation><ivec:param_set servicetype=\"print\"><ivec:jobID>00000001</ivec:jobID><vcn:ijoperation>SetPageConfiguration</vcn:ijoperation><vcn:nextpage>ON</vcn:nextpage></ivec:param_set></ivec:contents></cmd>"
+        );
+        assert_eq!(
+            build_set_page_configuration("00000001", false),
+            "<?xml version=\"1.0\" encoding=\"utf-8\" ?><cmd xmlns:ivec=\"http://www.canon.com/ns/cmd/2008/07/common/\" xmlns:vcn=\"http://www.canon.com/ns/cmd/2008/07/canon/\"><ivec:contents><ivec:operation>VendorCmd</ivec:operation><ivec:param_set servicetype=\"print\"><ivec:jobID>00000001</ivec:jobID><vcn:ijoperation>SetPageConfiguration</vcn:ijoperation><vcn:nextpage>OFF</vcn:nextpage></ivec:param_set></ivec:contents></cmd>"
+        );
+
+        // SendData PWGRaster + zero-size rejection.
+        assert_eq!(
+            build_send_data("00000001", SendDataFormat::PwgRaster, 123456).unwrap(),
+            "<?xml version=\"1.0\" encoding=\"utf-8\" ?><cmd xmlns:ivec=\"http://www.canon.com/ns/cmd/2008/07/common/\"><ivec:contents><ivec:operation>SendData</ivec:operation><ivec:param_set servicetype=\"print\"><ivec:jobID>00000001</ivec:jobID><ivec:format>PWGRaster</ivec:format><ivec:datasize>123456</ivec:datasize></ivec:param_set></ivec:contents></cmd>"
+        );
+        assert!(build_send_data("00000001", SendDataFormat::PwgRaster, 0).is_err());
+
+        // CancelJob.
+        assert_eq!(
+            build_cancel_job(ServiceType::Print, "00000001"),
+            "<?xml version=\"1.0\" encoding=\"utf-8\" ?><cmd xmlns:ivec=\"http://www.canon.com/ns/cmd/2008/07/common/\"><ivec:contents><ivec:operation>CancelJob</ivec:operation><ivec:param_set servicetype=\"print\"><ivec:jobID>00000001</ivec:jobID></ivec:param_set></ivec:contents></cmd>"
+        );
+
+        // Verify all generated XML documents parse cleanly with roxmltree.
+        for doc in [
+            sjc,
+            sjc_dt,
+            build_set_configuration("00000001", &duplex_cfg).unwrap(),
+            build_set_page_configuration("00000001", true),
+            build_send_data("00000001", SendDataFormat::PwgRaster, 64).unwrap(),
+            build_cancel_job(ServiceType::Print, "00000001"),
+        ] {
+            roxmltree::Document::parse(&doc).expect("generated IVEC XML must be well-formed");
+        }
     }
 }

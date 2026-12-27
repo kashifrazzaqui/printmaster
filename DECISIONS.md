@@ -66,3 +66,25 @@
 **Revisit if:** `nusb` hits macOS IOKit Printer Class driver-seize quirks (requiring `libusb` detach behavior), or Phase 4/5 needs native async streaming inside `libs/transport`.
 
 ---
+
+## 2026-12-27 — Phase 2 Image Decoding Dependency & Pure Core `libs/pwg-raster`
+**Decided by:** Agent  
+**Chosen:**
+1. Keep `libs/pwg-raster` free of image-format decoders (only `serde` + `thiserror`), implementing PWG Raster v2 header/PackBits encode+decode, MB5150 media tables, aspect-fit scaling, 180° duplex rotation, RGB→sGray conversion, and synthetic 600 dpi test page generation in pure Rust.
+2. Add `image 0.25` (`MIT OR Apache-2.0`, `default-features = false, features = ["png", "jpeg", "bmp"]`) in `apps/printmaster-cli` for decoding user-supplied image files before handing raw RGB8 buffers to `libs/pwg-raster`.
+
+**Alternatives:**
+- Direct format crates (`png 0.18` `MIT OR Apache-2.0` + `zune-jpeg 0.5` `MIT OR Apache-2.0 OR Zlib` + custom BMP parser + custom Lanczos/Catmull-Rom resizer).
+- Putting `image` directly inside `libs/pwg-raster` as a mandatory dependency.
+
+**Why:**
+- Keeping `libs/pwg-raster` dependency-minimal makes it clean and fast to compile for both the CLI and the Phase 5 IPP Everywhere server (`printmasterd`), which receives PWG Raster streams directly from macOS/CUPS without needing PNG/JPEG decoding.
+- In `apps/printmaster-cli`, `image 0.25` with selective features (`png`, `jpeg`, `bmp`) is pure Rust, mature (315M+ downloads, actively maintained in 2026), uses `zune-jpeg` under the hood for fast JPEG decoding, handles RGBA alpha compositing and ICC/color-type normalization uniformly, and avoids maintaining separate glue code per image format.
+
+**Trade-offs:**
+- `image 0.25` pulls in `png`, `zune-jpeg`, and `flate2` into the CLI binary and adds modest compile time compared to supporting only raw `.pwg` input.
+- High-quality downscaling/upscaling in `libs/pwg-raster` uses our own tested bilinear/area filter so scaling stays deterministic and available without the `image` crate.
+
+**Revisit if:** `printmaster print` later adds direct PDF rendering (e.g., via `pdfium-render` or `hayro`) or needs CMYK TIFF/WebP support.
+
+---

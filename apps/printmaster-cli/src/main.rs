@@ -1,7 +1,10 @@
-//! `printmaster` CLI — discover, inspect, configure, and maintain Canon MAXIFY MB5150 printers.
+//! `printmaster` CLI — discover, inspect, configure, maintain, and print to Canon MAXIFY MB5150 printers.
+
+mod print_cmd;
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use print_cmd::{PrintArgs, run_print};
 use printmaster_ivec::{
     DeviceCapability, DeviceSetting, FeederSource, InkGroup, IvecJobMetadata,
     MaintenanceCapability, MaintenanceCommand, PaperGapMode, PrintCapability, PrinterStatus,
@@ -83,6 +86,9 @@ enum Commands {
 
     /// Preview (dry-run by default) or execute printer maintenance commands.
     Maint(MaintArgs),
+
+    /// Render/encode and print images, PWG files, or a 600 dpi test page via IVEC + PWG Raster (dry-run by default).
+    Print(PrintArgs),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -290,6 +296,15 @@ fn main() -> Result<()> {
             }
         },
         Commands::Maint(args) => cmd_maint(host.as_deref(), port, timeout, json, args),
+        Commands::Print(args) => run_print(
+            host.as_deref(),
+            port,
+            timeout,
+            json,
+            args,
+            resolve_target_ip,
+            default_ivec_meta,
+        ),
     }
 }
 

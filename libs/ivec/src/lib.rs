@@ -32,7 +32,10 @@ pub use status::{
     ActiveIvecJob, InkMarker, PrinterStatus, TrayMediaInfo, parse_status_response,
 };
 pub use xml::{
-    IvecJobMetadata, NS_CIJN, NS_IVEC, NS_VCN, OperationResponse, ServiceType, build_end_job,
-    build_get_capability, build_get_status, build_mode_shift_control, build_mode_shift_enter,
-    build_power_off, build_power_on, build_start_job, parse_operation_response,
+    DuplexMode, IvecJobMetadata, MismatchMode, NS_CIJN, NS_IVEC, NS_VCN, OperationResponse,
+    PrintColorMode, PrintJobConfig, PrintQuality, SendDataFormat, ServiceType, build_cancel_job,
+    build_end_job, build_get_capability, build_get_status, build_mode_shift_control,
+    build_mode_shift_enter, build_power_off, build_power_on, build_send_data,
+    build_set_configuration, build_set_job_configuration, build_set_page_configuration,
+    build_start_job, parse_operation_response,
 };

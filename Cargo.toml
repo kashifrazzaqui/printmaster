@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "libs/transport",
     "libs/ivec",
+    "libs/pwg-raster",
     "apps/printmaster-cli",
 ]
 
@@ -16,6 +17,7 @@ license = "MIT OR Apache-2.0"
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 if-addrs = "0.16"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp"] }
 nusb = "0.2"
 roxmltree = "0.21"
 serde = { version = "1", features = ["derive"] }
@@ -24,3 +26,4 @@ thiserror = "2"
 
 printmaster-transport = { path = "libs/transport" }
 printmaster-ivec = { path = "libs/ivec" }
+printmaster-pwg-raster = { path = "libs/pwg-raster" }

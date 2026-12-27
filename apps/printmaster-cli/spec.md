@@ -25,6 +25,9 @@ Subcommands:
 5. `printmaster maint <operation> [--group all|black|color] [--dry-run | --execute]`
    - Supports `nozzle-check`, `clean`, `deep-clean`, `system-clean`, `agitate`, `auto-align`, `align-check`, `roller-clean`, `platen-clean`, `sheet-clean`, `power-off`.
    - **Safety default:** defaults to dry-run preview (printing exact IVEC + BJL frames that would be sent) unless `--execute` is explicitly supplied.
+6. `printmaster print [--test-page [--pages <N>] | <files>...] [--paper-size a4] [--media-type plain] [--mono] [--colorspace srgb|sgray] [--quality auto|normal|best] [--duplex off|long-edge|short-edge] [--copies <N>] [--output <file.pwg>] [--output-wire <file.bin>] [--execute]`
+   - Renders the built-in 600 dpi calibration test page or decodes `.png`, `.jpg`/`.jpeg`, `.bmp`, or `.pwg` inputs into verified MB5150 PWG Raster v2 pages wrapped in Canon IVEC (`StartJob`, `SetJobConfiguration`, `SetConfiguration`, per-page `SetPageConfiguration`, `SendData(PWGRaster)`, `EndJob`).
+   - **Safety default:** defaults to dry-run (encoding pages and printing exact dimensions, compression ratio, and IVEC XML envelopes without sending packets) unless `--execute` is explicitly supplied. `--output` writes a standard `.pwg` file; `--output-wire` writes the full IVEC + PWG binary wire stream.
 
 ## Dependencies
-- `anyhow`, `clap`, `serde`, `serde_json`, `printmaster-transport`, `printmaster-ivec`.
+- `anyhow`, `clap`, `image`, `serde`, `serde_json`, `printmaster-transport`, `printmaster-ivec`, `printmaster-pwg-raster`.

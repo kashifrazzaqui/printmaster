@@ -15,7 +15,12 @@ Provide pure, transport-agnostic builders and parsers for Canon MAXIFY/PIXMA IVE
 - `build_power_on(mode: &str) -> String` (default `"ModeA"`)
 - `build_power_off() -> String`
 - `build_start_job(job_id: &str, bidi: bool, meta: Option<&IvecJobMetadata>) -> String` (CDATA-safe escaping of `]]>`)
+- `build_set_job_configuration(job_id: &str, mismatch_mode: MismatchMode, datetime_yyyymmddhhmmss: Option<&str>) -> Result<String, IvecError>`
+- `build_set_configuration(job_id: &str, cfg: &PrintJobConfig) -> Result<String, IvecError>`
+- `build_set_page_configuration(job_id: &str, has_next_page: bool) -> String` (`VendorCmd`, `SetPageConfiguration`, `vcn:nextpage`)
+- `build_send_data(job_id: &str, format: SendDataFormat, data_size: usize) -> Result<String, IvecError>`
 - `build_end_job(job_id: &str) -> String`
+- `build_cancel_job(service: ServiceType, job_id: &str) -> String`
 - `build_mode_shift_enter(job_id: &str) -> String` (`VendorCmd`, `ModeShift`, `ijmode=1`)
 - `build_mode_shift_control() -> String` (`VendorCmd`, `ModeShift`, `ijmode=2`)
 
