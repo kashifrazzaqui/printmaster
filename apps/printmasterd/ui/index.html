@@ -1,0 +1,2015 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>PrintMaster — Canon MAXIFY MB5150</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --bg-page: #ffffff;
+    --bg-panel: #ffffff;
+    --bg-hero: #fafafa;
+    --bg-cell: #f8f8f8;
+    --bg-field: #f7f7f7;
+    --bg-hover: #f4f4f4;
+
+    --border: #e8e8e8;
+    --border-btn: #d4d4d4;
+    --border-focus: #d1d5db;
+
+    --ink-k: #1f2937;
+    --ink-k-edge: #374151;
+    --ink-c: #2563eb;
+    --ink-c-edge: #1d4ed8;
+    --ink-m: #db2777;
+    --ink-m-edge: #be185d;
+    --ink-y: #eab308;
+    --ink-y-edge: #ca8a04;
+
+    --ok: #16a34a;
+    --ok-bg: #f0fdf4;
+    --ok-edge: #bbf7d0;
+    --warn: #f59e0b;
+    --warn-bg: #fffbeb;
+    --warn-edge: #fde68a;
+    --err: #dc2626;
+    --err-bg: #fef2f2;
+    --err-edge: #fecaca;
+
+    --chip-all-bg: #dbeafe;
+    --chip-all-fg: #1e40af;
+    --chip-all-edge: #bfdbfe;
+    --chip-k-bg: #fce7f3;
+    --chip-k-fg: #9d174d;
+    --chip-k-edge: #fbcfe8;
+    --chip-c-bg: #fef3c7;
+    --chip-c-fg: #92400e;
+    --chip-c-edge: #fde68a;
+
+    --text-strong: #111111;
+    --text-btn: #050505;
+    --text-primary: #1f2937;
+    --text-secondary: #374151;
+    --text-status: #4b5563;
+    --text-body: #6b7280;
+    --text-muted: #9ca3af;
+
+    --radius-panel: 14px;
+    --radius-cell: 8px;
+    --radius-control: 6px;
+    --radius-readout: 5px;
+    --radius-chip: 4px;
+    --radius-pill: 20px;
+  }
+
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+  }
+
+  html {
+    scroll-behavior: smooth;
+    background: var(--bg-page);
+    color: var(--text-strong);
+    font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+    font-size: 14px;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  body {
+    background: var(--bg-page);
+    padding: 14px 32px 28px;
+    max-width: 1440px;
+    margin: 0 auto;
+  }
+
+  .stack {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  /* Top Bar */
+  .topbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 12px 0;
+    gap: 16px;
+  }
+
+  .topbar-left {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+
+  .pill-mark {
+    width: 32px;
+    height: 20px;
+    border-radius: var(--radius-pill);
+    background: var(--text-strong);
+    position: relative;
+    flex-shrink: 0;
+  }
+
+  .pill-mark::after {
+    content: "";
+    position: absolute;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: #ffffff;
+    top: 50%;
+    right: 6px;
+    transform: translateY(-50%);
+  }
+
+  .topbar-status {
+    font-size: 13px;
+    line-height: 18px;
+    font-weight: 500;
+    color: var(--text-strong);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    justify-content: center;
+  }
+
+  .topbar-status .sep {
+    color: var(--text-muted);
+  }
+
+  .topbar-status .uri {
+    font-variant-numeric: tabular-nums;
+    color: var(--text-status);
+    font-weight: 400;
+  }
+
+  .mode-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 7px;
+    border-radius: var(--radius-chip);
+    font-size: 11px;
+    font-weight: 500;
+    background: var(--warn-bg);
+    color: #92400e;
+    border: 1px solid var(--warn-edge);
+  }
+
+  .mode-badge.live {
+    background: var(--ok-bg);
+    color: var(--ok);
+    border-color: var(--ok-edge);
+  }
+
+  .topbar-right {
+    display: flex;
+    align-items: center;
+    gap: 22px;
+  }
+
+  .nav-link {
+    font-size: 13px;
+    line-height: 18px;
+    font-weight: 400;
+    color: var(--text-strong);
+    text-decoration: none;
+    position: relative;
+    padding-bottom: 2px;
+  }
+
+  .nav-link::after {
+    content: "";
+    position: absolute;
+    left: 0;
+    bottom: 0;
+    width: 100%;
+    height: 1px;
+    background: var(--text-strong);
+    transform: scaleX(0);
+    transform-origin: left;
+    transition: transform 160ms ease;
+  }
+
+  .nav-link:hover::after,
+  .nav-link:focus-visible::after {
+    transform: scaleX(1);
+  }
+
+  /* Panels */
+  .panel {
+    background: var(--bg-panel);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-panel);
+    padding: 24px 28px;
+  }
+
+  .panel-hero {
+    background: var(--bg-hero);
+    padding: 28px 28px 32px;
+    position: relative;
+    overflow: hidden;
+  }
+
+  /* Typography */
+  .hero-title {
+    font-size: 28px;
+    line-height: 34px;
+    font-weight: 600;
+    letter-spacing: -0.56px;
+    color: var(--text-strong);
+    position: relative;
+    z-index: 2;
+  }
+
+  .section-heading {
+    font-size: 20px;
+    line-height: 26px;
+    font-weight: 600;
+    letter-spacing: -0.2px;
+    color: var(--text-strong);
+  }
+
+  .panel-title {
+    font-size: 16px;
+    line-height: 22px;
+    font-weight: 600;
+    color: var(--text-strong);
+  }
+
+  .muted-sub {
+    font-size: 13px;
+    line-height: 18px;
+    color: var(--text-body);
+    margin-top: 4px;
+  }
+
+  /* Hero Illustration */
+  .hero-header {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    position: relative;
+  }
+
+  .hero-illus {
+    position: absolute;
+    top: -16px;
+    right: 24px;
+    width: 360px;
+    height: 280px;
+    object-fit: contain;
+    opacity: 0.22;
+    pointer-events: none;
+    z-index: 1;
+    mix-blend-mode: multiply;
+    animation: illusIn 700ms ease-out 150ms both;
+  }
+
+  @keyframes illusIn {
+    from { opacity: 0; transform: scale(1.02); }
+    to { opacity: 0.22; transform: scale(1); }
+  }
+
+  /* Status Grid */
+  .status-grid {
+    display: grid;
+    grid-template-columns: repeat(6, 1fr);
+    gap: 8px;
+    margin-top: 26px;
+    position: relative;
+    z-index: 2;
+  }
+
+  .status-cell {
+    background: var(--bg-cell);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-cell);
+    height: 84px;
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    animation: cellFade 200ms ease both;
+  }
+
+  .status-cell:nth-child(1) { animation-delay: 0ms; }
+  .status-cell:nth-child(2) { animation-delay: 40ms; }
+  .status-cell:nth-child(3) { animation-delay: 80ms; }
+  .status-cell:nth-child(4) { animation-delay: 120ms; }
+  .status-cell:nth-child(5) { animation-delay: 160ms; }
+  .status-cell:nth-child(6) { animation-delay: 200ms; }
+
+  @keyframes cellFade {
+    from { opacity: 0; }
+    to { opacity: 1; }
+  }
+
+  .status-cap {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 11px;
+    line-height: 14px;
+    font-weight: 500;
+    text-transform: uppercase;
+    letter-spacing: 0.44px;
+    color: var(--text-status);
+  }
+
+  .dot {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+
+  .dot-ok { background: var(--ok); }
+  .dot-dark { background: var(--text-primary); }
+  .dot-warn { background: var(--warn); }
+  .dot-err { background: var(--err); }
+  .dot-muted { background: var(--text-muted); }
+
+  .status-val {
+    margin-top: 6px;
+    font-size: 12px;
+    line-height: 16px;
+    font-weight: 500;
+    color: var(--text-status);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  /* Gauges (Ink & Trays) */
+  .gauges-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+    margin-top: 26px;
+    position: relative;
+    z-index: 2;
+  }
+
+  .well {
+    background: var(--bg-cell);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-panel);
+    min-height: 138px;
+    padding: 14px 16px;
+  }
+
+  .ink-grid {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 8px;
+    margin-top: 20px;
+  }
+
+  .ink-item {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 6px;
+  }
+
+  .readout {
+    display: inline-flex;
+    align-items: center;
+    font-size: 17px;
+    line-height: 22px;
+    font-weight: 600;
+    letter-spacing: -0.17px;
+    font-variant-numeric: tabular-nums;
+    padding: 3px 7px;
+    border-radius: var(--radius-readout);
+    border: 1px solid transparent;
+    background: #ffffff;
+  }
+
+  .readout-k { color: var(--ink-k); border-color: var(--ink-k-edge); }
+  .readout-c { color: var(--ink-c); border-color: var(--ink-c-edge); }
+  .readout-m { color: var(--ink-m); border-color: var(--ink-m-edge); }
+  .readout-y { color: var(--ink-y); border-color: var(--ink-y-edge); }
+  .readout-low { color: var(--err); background: var(--err-bg); border-color: var(--err-edge); }
+
+  .readout-ok { color: var(--ok); background: var(--ok-bg); border-color: var(--ok-edge); font-size: 14px; line-height: 20px; }
+  .readout-warn { color: var(--warn); background: var(--warn-bg); border-color: var(--warn-edge); font-size: 14px; line-height: 20px; }
+  .readout-err { color: var(--err); background: var(--err-bg); border-color: var(--err-edge); font-size: 14px; line-height: 20px; }
+
+  .ink-cap {
+    font-size: 10px;
+    line-height: 13px;
+    font-weight: 500;
+    text-transform: uppercase;
+    letter-spacing: 0.3px;
+    color: var(--text-body);
+  }
+
+  .ink-code {
+    font-size: 10.5px;
+    line-height: 13px;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .tray-grid {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 10px 8px;
+    margin-top: 18px;
+  }
+
+  .tray-item {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .tray-meta {
+    font-size: 12px;
+    line-height: 16px;
+    color: var(--text-secondary);
+  }
+
+  /* Print Queue & Test Page */
+  .queue-section {
+    display: grid;
+    grid-template-columns: 2fr 1fr;
+    gap: 28px;
+    margin-top: 30px;
+    position: relative;
+    z-index: 2;
+  }
+
+  .queue-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 14px;
+  }
+
+  .queue-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13px;
+    line-height: 17px;
+  }
+
+  .queue-table th {
+    text-align: left;
+    font-size: 11px;
+    line-height: 14px;
+    font-weight: 500;
+    text-transform: uppercase;
+    letter-spacing: 0.44px;
+    color: var(--text-muted);
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .queue-table td {
+    padding: 10px;
+    border-bottom: 1px solid var(--border);
+    color: var(--text-status);
+    font-variant-numeric: tabular-nums;
+    vertical-align: middle;
+  }
+
+  .queue-table td.job-title {
+    font-weight: 500;
+    color: var(--text-primary);
+  }
+
+  .job-state {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 12px;
+    font-weight: 500;
+    padding: 2px 7px;
+    border-radius: var(--radius-chip);
+    border: 1px solid var(--border);
+    background: #ffffff;
+  }
+
+  .job-state.printing {
+    color: var(--ok);
+    background: var(--ok-bg);
+    border-color: var(--ok-edge);
+  }
+
+  .job-state.queued {
+    color: var(--warn);
+    background: var(--warn-bg);
+    border-color: var(--warn-edge);
+  }
+
+  .empty-state {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 22px 0;
+    color: var(--text-body);
+  }
+
+  .empty-state p {
+    font-size: 13px;
+    line-height: 17px;
+  }
+
+  .empty-state span {
+    display: block;
+    font-size: 11.5px;
+    line-height: 15px;
+    color: var(--text-muted);
+    margin-top: 2px;
+  }
+
+  /* Forms & Controls */
+  .form-grid-2 {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 14px 12px;
+  }
+
+  .field {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .field.full {
+    grid-column: 1 / -1;
+  }
+
+  .field label {
+    font-size: 13px;
+    line-height: 18px;
+    font-weight: 400;
+    color: var(--text-body);
+  }
+
+  .input,
+  .select {
+    height: 38px;
+    background: var(--bg-field);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-control);
+    padding: 0 10px;
+    font-family: inherit;
+    font-size: 13px;
+    line-height: 18px;
+    color: var(--text-primary);
+    outline: none;
+    transition: border-color 150ms ease, box-shadow 150ms ease;
+    width: 100%;
+  }
+
+  .select-lg {
+    height: 42px;
+    font-size: 14px;
+    font-weight: 500;
+    padding: 0 14px;
+  }
+
+  .input:focus,
+  .select:focus {
+    border-color: var(--border-focus);
+    box-shadow: 0 0 0 2px #9ca3af;
+  }
+
+  .toggle-row {
+    display: flex;
+    align-items: center;
+    gap: 18px;
+    flex-wrap: wrap;
+    padding-top: 2px;
+  }
+
+  .check-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 13px;
+    line-height: 18px;
+    color: var(--text-primary);
+    cursor: pointer;
+  }
+
+  .check-label input {
+    width: 14px;
+    height: 14px;
+    accent-color: var(--text-strong);
+    cursor: pointer;
+  }
+
+  /* Chips */
+  .chip-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .chip {
+    display: inline-flex;
+    align-items: center;
+    padding: 5px 10px;
+    border-radius: var(--radius-chip);
+    font-size: 12px;
+    line-height: 16px;
+    font-weight: 500;
+    border: 1px solid transparent;
+    cursor: pointer;
+    background: var(--bg-field);
+    color: var(--text-status);
+    transition: opacity 120ms ease, transform 100ms ease;
+  }
+
+  .chip:active { transform: scale(0.98); }
+
+  .chip-all { background: var(--chip-all-bg); color: var(--chip-all-fg); border-color: var(--chip-all-edge); }
+  .chip-k { background: var(--chip-k-bg); color: var(--chip-k-fg); border-color: var(--chip-k-edge); }
+  .chip-c { background: var(--chip-c-bg); color: var(--chip-c-fg); border-color: var(--chip-c-edge); }
+  .chip:not(.active) { opacity: 0.55; }
+
+  /* Buttons */
+  .btn-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-top: 18px;
+  }
+
+  .btn-group {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 7px;
+    height: 34px;
+    padding: 0 14px;
+    border-radius: var(--radius-control);
+    border: 1px solid var(--border-btn);
+    background: #ffffff;
+    color: var(--text-btn);
+    font-family: inherit;
+    font-size: 13px;
+    line-height: 18px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: border-color 120ms ease, background-color 120ms ease, transform 100ms ease;
+  }
+
+  .btn:hover {
+    border-color: var(--text-muted);
+    background: var(--bg-cell);
+  }
+
+  .btn:active {
+    transform: scale(0.98);
+  }
+
+  .btn-primary {
+    background: var(--text-strong);
+    border-color: var(--text-strong);
+    color: #ffffff;
+  }
+
+  .btn-primary:hover {
+    background: #262626;
+    border-color: #262626;
+  }
+
+  .btn-sm {
+    height: 28px;
+    padding: 0 10px;
+    font-size: 12px;
+  }
+
+  .link-clear {
+    background: none;
+    border: none;
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text-body);
+    cursor: pointer;
+    transition: color 150ms ease;
+  }
+
+  .link-clear:hover {
+    color: var(--text-strong);
+  }
+
+  .icon {
+    width: 14px;
+    height: 14px;
+    flex-shrink: 0;
+  }
+
+  /* Two-Column Row: Maintenance & Device Settings */
+  .two-col {
+    display: grid;
+    grid-template-columns: 1fr 1.15fr;
+    gap: 8px;
+  }
+
+  .maint-wireframe {
+    margin-top: 16px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-cell);
+    background: var(--bg-cell);
+    padding: 14px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12px;
+    line-height: 18px;
+    color: var(--text-status);
+    min-height: 112px;
+    white-space: pre-wrap;
+  }
+
+  /* Device Settings Rows */
+  .settings-list {
+    margin-top: 16px;
+  }
+
+  .setting-row {
+    display: grid;
+    grid-template-columns: 220px 1fr;
+    align-items: center;
+    gap: 20px;
+    padding: 12px 0;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .setting-row:last-child {
+    border-bottom: none;
+    padding-bottom: 0;
+  }
+
+  .setting-label {
+    font-size: 13px;
+    line-height: 20px;
+    color: var(--text-body);
+  }
+
+  .setting-control {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    flex-wrap: wrap;
+  }
+
+  .time-pair {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .time-pair .input {
+    width: 108px;
+    height: 34px;
+  }
+
+  /* Scanner Panel */
+  .scanner-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+  }
+
+  .sensor-pills {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .sensor-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-radius: var(--radius-readout);
+    font-size: 12px;
+    font-weight: 500;
+    border: 1px solid var(--border);
+    background: var(--bg-cell);
+    color: var(--text-status);
+  }
+
+  .scanner-body {
+    display: grid;
+    grid-template-columns: 486px 1fr;
+    gap: 28px;
+    margin-top: 22px;
+  }
+
+  .wireframe-box {
+    width: 486px;
+    height: 356px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-cell);
+    background: linear-gradient(180deg, #f8f8f8 0%, #e5e7eb 100%);
+    position: relative;
+    overflow: hidden;
+  }
+
+  .wireframe-tab {
+    position: absolute;
+    top: 12px;
+    left: 12px;
+    background: #ffffff;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-control);
+    padding: 6px 12px;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text-body);
+    z-index: 2;
+  }
+
+  .wireframe-svg {
+    width: 100%;
+    height: 100%;
+    display: block;
+  }
+
+  .xml-overlay {
+    position: absolute;
+    inset: 0;
+    background: rgba(250, 250, 250, 0.96);
+    padding: 48px 16px 16px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11.5px;
+    line-height: 17px;
+    color: var(--text-primary);
+    overflow: auto;
+    display: none;
+    z-index: 1;
+  }
+
+  .xml-overlay.visible {
+    display: block;
+  }
+
+  .scan-results {
+    margin-top: 16px;
+    border-top: 1px solid var(--border);
+    padding-top: 14px;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .scan-result-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 10px;
+    background: var(--bg-cell);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-control);
+    font-size: 12px;
+    color: var(--text-primary);
+  }
+
+  .scan-result-item span {
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Toast Notification */
+  .toast-wrap {
+    position: fixed;
+    top: 20px;
+    right: 32px;
+    z-index: 50;
+    pointer-events: none;
+  }
+
+  .toast {
+    width: 360px;
+    min-height: 82px;
+    background: var(--bg-field);
+    border: 1px solid var(--border-btn);
+    border-radius: var(--radius-panel);
+    padding: 14px 16px;
+    pointer-events: none;
+    opacity: 0;
+    transform: translateY(-12px);
+    transition: opacity 220ms ease-out, transform 220ms ease-out;
+  }
+
+  .toast.show {
+    opacity: 1;
+    transform: translateY(0);
+    pointer-events: auto;
+  }
+
+  .toast-title {
+    font-size: 13px;
+    line-height: 18px;
+    font-weight: 600;
+    color: var(--text-strong);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .toast-msg {
+    margin-top: 5px;
+    font-size: 12.5px;
+    line-height: 18px;
+    color: var(--text-body);
+  }
+
+  /* Footer */
+  .footer {
+    text-align: center;
+    padding-top: 18px;
+  }
+
+  .footer-lamps {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 18px;
+    flex-wrap: wrap;
+    font-size: 15px;
+    line-height: 22px;
+    font-weight: 600;
+    color: var(--text-strong);
+  }
+
+  .footer-lamp {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .footer-note {
+    margin-top: 14px;
+    font-size: 12.5px;
+    line-height: 18px;
+    color: var(--text-body);
+  }
+
+  /* Responsive */
+  @media (max-width: 1120px) {
+    .hero-illus { width: 300px; opacity: 0.14; }
+    .scanner-body { grid-template-columns: 380px 1fr; }
+    .wireframe-box { width: 100%; height: 320px; }
+  }
+
+  @media (max-width: 900px) {
+    body { padding: 14px 20px 24px; }
+    .topbar { flex-wrap: wrap; }
+    .topbar-status { order: 3; width: 100%; justify-content: flex-start; padding-top: 4px; }
+    .hero-title { font-size: 24px; line-height: 30px; }
+    .hero-illus { display: none; }
+    .status-grid { grid-template-columns: repeat(3, 1fr); }
+    .gauges-grid,
+    .queue-section,
+    .two-col,
+    .scanner-body { grid-template-columns: 1fr; }
+    .setting-row { grid-template-columns: 1fr; gap: 8px; }
+    .wireframe-box { width: 100%; height: 260px; }
+    .toast-wrap { right: 20px; left: 20px; }
+    .toast { width: 100%; max-width: 360px; margin-left: auto; }
+  }
+
+  @media (max-width: 640px) {
+    body { padding: 12px 14px 20px; }
+    .status-grid,
+    .ink-grid,
+    .tray-grid,
+    .form-grid-2 { grid-template-columns: 1fr; }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+      animation-duration: 0.01ms !important;
+      transition-duration: 150ms !important;
+    }
+  }
+</style>
+</head>
+<body>
+
+<div class="stack">
+  <!-- Top Status Bar -->
+  <header class="topbar">
+    <div class="topbar-left">
+      <div class="pill-mark" aria-hidden="true"></div>
+      <span style="font-weight:600; font-size:13px;">PrintMaster</span>
+    </div>
+
+    <div class="topbar-status">
+      <span id="topModel">Canon MAXIFY MB5150</span>
+      <span class="sep">·</span>
+      <span id="topConn" style="color:var(--text-status);">Connecting...</span>
+      <span class="sep">·</span>
+      <span id="topFw">FW —</span>
+      <span class="sep">·</span>
+      <span class="uri" id="topIppUri">ipp://127.0.0.1:6310/ipp/print</span>
+      <span class="mode-badge" id="modeBadge">Dry Run</span>
+    </div>
+
+    <nav class="topbar-right" aria-label="Dashboard sections">
+      <a class="nav-link" href="#print">Print</a>
+      <a class="nav-link" href="#maintenance">Maintenance</a>
+      <a class="nav-link" href="#settings">Settings</a>
+      <a class="nav-link" href="#scanner">Scanner</a>
+      <button class="btn btn-sm" id="refreshBtn" type="button">
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+        Refresh
+      </button>
+    </nav>
+  </header>
+
+  <!-- Hero Panel: Status, Ink & Trays, Print Queue & Test Page -->
+  <section class="panel panel-hero" id="print">
+    <div class="hero-header">
+      <h1 class="hero-title">Canon MAXIFY MB5150</h1>
+      <img
+        class="hero-illus"
+        src="https://images.tryjuice.ai/assets/gen_BuyLarHGF_PWpDUjvhvrr4xH/0.webp"
+        data-img="0"
+        alt="illustration: pale isometric technical drawing of the Canon MAXIFY MB5150 multifunction printer with angled top scanner lid, front control panel strip and paper tray, fine #9ca3af outlines with #f8f8f8 and #e5e7eb shaded faces on #fafafa ground"
+      >
+    </div>
+
+    <!-- Six Status Cells -->
+    <div class="status-grid">
+      <div class="status-cell">
+        <div class="status-cap"><span class="dot dot-muted" id="dotConn"></span>Printer</div>
+        <div class="status-val" id="statConn">Loading...</div>
+      </div>
+      <div class="status-cell">
+        <div class="status-cap"><span class="dot dot-dark"></span>Firmware</div>
+        <div class="status-val" id="statFw">—</div>
+      </div>
+      <div class="status-cell">
+        <div class="status-cap"><span class="dot dot-warn" id="dotDry"></span>Dry Run</div>
+        <div class="status-val" id="statDry">—</div>
+      </div>
+      <div class="status-cell">
+        <div class="status-cap"><span class="dot dot-err" id="dotLive"></span>Live Hardware</div>
+        <div class="status-val" id="statLive">—</div>
+      </div>
+      <div class="status-cell">
+        <div class="status-cap"><span class="dot dot-muted"></span>Local IPP</div>
+        <div class="status-val" id="statLocalIpp">—</div>
+      </div>
+      <div class="status-cell">
+        <div class="status-cap"><span class="dot dot-dark"></span>Device Host</div>
+        <div class="status-val" id="statLanHost">—</div>
+      </div>
+    </div>
+
+    <!-- Ink & Trays -->
+    <div class="gauges-grid">
+      <div class="well">
+        <h2 class="section-heading">Ink &amp; Trays</h2>
+        <div class="ink-grid" id="inkGrid">
+          <div class="ink-item">
+            <span class="readout readout-k">—</span>
+            <span class="ink-cap">Black</span>
+            <span class="ink-code">Waiting for status</span>
+          </div>
+          <div class="ink-item">
+            <span class="readout readout-c">—</span>
+            <span class="ink-cap">Cyan</span>
+            <span class="ink-code">Waiting for status</span>
+          </div>
+          <div class="ink-item">
+            <span class="readout readout-m">—</span>
+            <span class="ink-cap">Magenta</span>
+            <span class="ink-code">Waiting for status</span>
+          </div>
+          <div class="ink-item">
+            <span class="readout readout-y">—</span>
+            <span class="ink-cap">Yellow</span>
+            <span class="ink-code">Waiting for status</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="well">
+        <h2 class="section-heading">Paper Cassettes</h2>
+        <div class="tray-grid" id="trayGrid">
+          <div class="tray-item">
+            <span class="readout readout-warn">Cassette</span>
+            <span class="tray-meta">Waiting for telemetry...</span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Print Queue & Test Page -->
+    <div class="queue-section">
+      <div>
+        <div class="queue-header">
+          <h3 class="panel-title">Print Queue</h3>
+          <button class="link-clear" id="clearQueueBtn" type="button">Clear Completed</button>
+        </div>
+
+        <table class="queue-table" id="queueTable" style="display:none;">
+          <thead>
+            <tr>
+              <th>ID</th>
+              <th>Title</th>
+              <th>Protocol</th>
+              <th>State</th>
+              <th>Pages / Wire</th>
+              <th></th>
+            </tr>
+          </thead>
+          <tbody id="queueBody"></tbody>
+        </table>
+
+        <div class="empty-state" id="queueEmpty">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+          <div>
+            <p>No print jobs yet</p>
+            <span>Submit via IPP 2.0 or run a Test Page preview on the right.</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Quick Test-Print Form -->
+      <div>
+        <h3 class="panel-title" style="margin-bottom:14px;">Test Page</h3>
+        <form id="testPrintForm">
+          <div class="form-grid-2">
+            <div class="field">
+              <label for="tpProtocol">Protocol</label>
+              <select class="select" id="tpProtocol">
+                <option value="bjraster3">BJRaster3</option>
+                <option value="pwg">PWG Raster</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="tpSize">Paper Size</label>
+              <select class="select" id="tpSize">
+                <option value="a4">A4</option>
+                <option value="letter">Letter</option>
+                <option value="legal">Legal</option>
+                <option value="a5">A5</option>
+                <option value="a6">A6</option>
+                <option value="4x6">4×6 Photo</option>
+                <option value="5x7">5×7 Photo</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="tpMedia">Media Type</label>
+              <select class="select" id="tpMedia">
+                <option value="plain">Plain Paper</option>
+                <option value="glossy-ii">Photo Plus Glossy II</option>
+                <option value="luster">Photo Pro Luster</option>
+                <option value="semi-gloss">Photo Plus Semi-gloss</option>
+                <option value="glossy">Glossy Photo</option>
+                <option value="matte">Matte Photo</option>
+                <option value="highres">High Resolution</option>
+                <option value="envelope">Envelope</option>
+                <option value="label">Label Paper</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="tpQuality">Quality</label>
+              <select class="select" id="tpQuality">
+                <option value="standard" selected>Standard</option>
+                <option value="fine">Fine / High</option>
+                <option value="draft">Draft</option>
+              </select>
+            </div>
+            <div class="field full">
+              <div class="toggle-row">
+                <label class="check-label">
+                  <input type="checkbox" id="tpMono"> Monochrome
+                </label>
+                <label class="check-label">
+                  <input type="checkbox" id="tpDuplex"> Duplex (long-edge)
+                </label>
+              </div>
+            </div>
+          </div>
+
+          <div class="btn-row">
+            <div class="btn-group">
+              <button class="btn" id="tpPreviewBtn" type="button">
+                <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+                Dry-Run Preview
+              </button>
+              <button class="btn btn-primary" id="tpPrintBtn" type="submit">
+                <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 6 2 18 2 18 9"/><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><rect x="6" y="14" width="12" height="8"/></svg>
+                Print Live
+              </button>
+            </div>
+          </div>
+        </form>
+      </div>
+    </div>
+  </section>
+
+  <!-- Two-Column Row: Maintenance & Device Settings -->
+  <div class="two-col">
+    <!-- Maintenance -->
+    <section class="panel" id="maintenance">
+      <h2 class="panel-title">Maintenance</h2>
+      <p class="muted-sub">Preview exact IVEC + BJL frames or run printhead, roller, and power commands.</p>
+
+      <div class="field" style="margin-top:18px;">
+        <label for="maintOp">Operation</label>
+        <select class="select select-lg" id="maintOp">
+          <option value="nozzle-check">Nozzle Check</option>
+          <option value="clean">Print Head Cleaning</option>
+          <option value="deep-clean">Deep Cleaning</option>
+          <option value="system-clean">System Cleaning</option>
+          <option value="agitate">Ink Agitation</option>
+          <option value="auto-align">Auto Head Alignment</option>
+          <option value="align-check">Head Alignment Check</option>
+          <option value="roller-clean">Roller Cleaning</option>
+          <option value="platen-clean">Bottom Plate (Platen) Cleaning</option>
+          <option value="sheet-clean">Sheet Cleaning</option>
+          <option value="power-off">Power Off</option>
+        </select>
+      </div>
+
+      <div class="field" style="margin-top:16px;">
+        <label>Ink Group</label>
+        <div class="chip-row" id="inkGroupChips">
+          <button type="button" class="chip chip-all active" data-group="all">All</button>
+          <button type="button" class="chip chip-k" data-group="black">Black</button>
+          <button type="button" class="chip chip-c" data-group="color">Color</button>
+        </div>
+      </div>
+
+      <div class="btn-row">
+        <div class="btn-group">
+          <button class="btn" id="maintPreviewBtn" type="button">
+            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+            Preview Wire
+          </button>
+          <button class="btn btn-primary" id="maintRunBtn" type="button">
+            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polygon points="5 3 19 12 5 21 5 3"/></svg>
+            Run Operation
+          </button>
+        </div>
+      </div>
+
+      <pre class="maint-wireframe" id="maintWireOutput">Loading wire preview...</pre>
+    </section>
+
+    <!-- Device Settings -->
+    <section class="panel" id="settings">
+      <div style="display:flex; align-items:center; justify-content:space-between; gap:8px;">
+        <h2 class="section-heading">Device Settings</h2>
+        <div class="btn-group">
+          <button class="btn btn-sm" id="previewSettingsBtn" type="button">Preview</button>
+          <button class="btn btn-sm btn-primary" id="saveSettingsBtn" type="button">Apply</button>
+        </div>
+      </div>
+
+      <div class="settings-list">
+        <div class="setting-row">
+          <div class="setting-label">Silent Mode</div>
+          <div class="setting-control">
+            <label class="check-label"><input type="radio" name="silentMode" value="off" checked> Off</label>
+            <label class="check-label"><input type="radio" name="silentMode" value="on"> On</label>
+            <label class="check-label"><input type="radio" name="silentMode" value="scheduled"> Scheduled</label>
+            <div class="time-pair" id="silentTimes" style="opacity:0.45;">
+              <input class="input" type="time" id="silentStart" value="22:00" disabled aria-label="Start time">
+              <span style="color:var(--text-muted);">–</span>
+              <input class="input" type="time" id="silentEnd" value="07:00" disabled aria-label="End time">
+            </div>
+          </div>
+        </div>
+
+        <div class="setting-row">
+          <div class="setting-label">Ink Dry Level (0–5)</div>
+          <div class="setting-control">
+            <select class="select" id="inkDry" style="width:140px;">
+              <option value="0">0 (Shortest)</option>
+              <option value="1">1</option>
+              <option value="2">2</option>
+              <option value="3" selected>3 (Default)</option>
+              <option value="4">4</option>
+              <option value="5">5 (Longest)</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="setting-row">
+          <div class="setting-label">Paper Gap</div>
+          <div class="setting-control">
+            <select class="select" id="paperGap" style="width:140px;">
+              <option value="auto" selected>Auto</option>
+              <option value="wide">Wide (Abrasion)</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="setting-row">
+          <div class="setting-label">Auto Power</div>
+          <div class="setting-control">
+            <label class="check-label"><input type="checkbox" id="autoPowerOn" checked> Auto Power On</label>
+            <select class="select" id="autoPowerOff" style="width:130px;" aria-label="Auto power off">
+              <option value="off">Off: Disabled</option>
+              <option value="15">Off: 15 min</option>
+              <option value="30">Off: 30 min</option>
+              <option value="60" selected>Off: 60 min</option>
+              <option value="120">Off: 120 min</option>
+              <option value="240">Off: 240 min</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="setting-row">
+          <div class="setting-label">Feed Protection</div>
+          <div class="setting-control">
+            <label class="check-label"><input type="checkbox" id="preventDouble"> Prevent Double Feed</label>
+            <label class="check-label"><input type="checkbox" id="preventJam"> Prevent Paper Jam</label>
+          </div>
+        </div>
+
+        <div class="setting-row">
+          <div class="setting-label">Sensors</div>
+          <div class="setting-control">
+            <label class="check-label"><input type="checkbox" id="inkDetect" checked> Ink Detection</label>
+            <label class="check-label"><input type="checkbox" id="paperDetect" checked> Paper Size Detection</label>
+          </div>
+        </div>
+      </div>
+
+      <pre class="maint-wireframe" id="settingsWireOutput" style="display:none; min-height:72px;"></pre>
+    </section>
+  </div>
+
+  <!-- Scanner (eSCL v2.5) Panel -->
+  <section class="panel" id="scanner">
+    <div class="scanner-head">
+      <div>
+        <h2 class="panel-title">Scanner (eSCL v2.5)</h2>
+        <p class="muted-sub" id="scannerSubtitle">Live sensor status · Flatbed (1200 dpi) &amp; Single-Pass Duplex ADF (600 dpi)</p>
+      </div>
+      <div class="sensor-pills">
+        <span class="sensor-pill" id="scannerStatePill"><span class="dot dot-muted" id="dotScanner"></span>Scanner: —</span>
+        <span class="sensor-pill" id="adfStatePill"><span class="dot dot-muted" id="dotAdf"></span>ADF: —</span>
+      </div>
+    </div>
+
+    <div class="scanner-body">
+      <!-- Wireframe Preview -->
+      <div>
+        <div class="wireframe-box">
+          <div class="wireframe-tab" id="previewTabLabel">Preview</div>
+          <svg class="wireframe-svg" viewBox="0 0 486 356" fill="none" aria-label="Scanner bed wireframe preview">
+            <g stroke="#d4d4d4" stroke-width="1">
+              <!-- Converging perspective lines -->
+              <line x1="80" y1="60" x2="20" y2="356"/>
+              <line x1="145" y1="60" x2="112" y2="356"/>
+              <line x1="210" y1="60" x2="205" y2="356"/>
+              <line x1="276" y1="60" x2="298" y2="356"/>
+              <line x1="341" y1="60" x2="390" y2="356"/>
+              <line x1="406" y1="60" x2="466" y2="356"/>
+              <!-- Horizontal depth lines -->
+              <line x1="80" y1="60" x2="406" y2="60"/>
+              <line x1="72" y1="98" x2="414" y2="98"/>
+              <line x1="62" y1="144" x2="424" y2="144"/>
+              <line x1="50" y1="202" x2="436" y2="202"/>
+              <line x1="36" y1="272" x2="450" y2="272"/>
+              <line x1="20" y1="356" x2="466" y2="356"/>
+            </g>
+          </svg>
+          <pre class="xml-overlay" id="scanXmlOverlay"></pre>
+        </div>
+
+        <div class="scan-results" id="scanResults">
+          <span style="font-size:12px; color:var(--text-muted);">No scanned pages yet.</span>
+        </div>
+      </div>
+
+      <!-- Scanner Controls -->
+      <div>
+        <div class="form-grid-2">
+          <div class="field">
+            <label for="scanSource">Source</label>
+            <select class="select" id="scanSource">
+              <option value="platen">Flatbed (Platen)</option>
+              <option value="adf">ADF Simplex</option>
+              <option value="adf-duplex">ADF Duplex (Single-Pass)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="scanDpi">DPI</label>
+            <select class="select" id="scanDpi">
+              <option value="75">75 DPI</option>
+              <option value="100">100 DPI</option>
+              <option value="150">150 DPI</option>
+              <option value="200">200 DPI</option>
+              <option value="300" selected>300 DPI</option>
+              <option value="600">600 DPI</option>
+              <option value="1200">1200 DPI (Platen only)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="scanColor">Color Mode</label>
+            <select class="select" id="scanColor">
+              <option value="color">Color (RGB24)</option>
+              <option value="gray">Grayscale (8-bit)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="scanFormat">Format</label>
+            <select class="select" id="scanFormat">
+              <option value="jpeg">JPEG</option>
+              <option value="pdf">PDF</option>
+            </select>
+          </div>
+
+          <div class="field">
+            <label for="scanRegionPreset">Scan Region</label>
+            <select class="select" id="scanRegionPreset">
+              <option value="a4" selected>A4 (210×297 mm)</option>
+              <option value="letter">US Letter (8.5×11 in)</option>
+              <option value="legal">US Legal (ADF only)</option>
+              <option value="a5">A5 (148×210 mm)</option>
+              <option value="4x6">4×6 Photo</option>
+              <option value="max">Full Bed / Feeder Max</option>
+              <option value="custom">Custom (mm)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="scanW">Custom W × H (mm)</label>
+            <div style="display:flex; gap:8px;">
+              <input class="input" id="scanW" type="number" value="210" min="10" max="216" disabled aria-label="Width mm">
+              <input class="input" id="scanH" type="number" value="297" min="10" max="356" disabled aria-label="Height mm">
+            </div>
+          </div>
+
+          <div class="field">
+            <label for="scanComp">Compression (0=Best .. 2=Small)</label>
+            <select class="select" id="scanComp">
+              <option value="0">0 — Highest Quality</option>
+              <option value="1" selected>1 — Normal</option>
+              <option value="2">2 — Higher Compression</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="scanSharpen">Sharpen (0–1)</label>
+            <select class="select" id="scanSharpen">
+              <option value="0" selected>0 — Off</option>
+              <option value="1">1 — On</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="btn-row">
+          <div class="btn-group">
+            <button class="btn" id="scanXmlBtn" type="button">Preview XML</button>
+            <button class="btn btn-primary" id="scanStartBtn" type="button">Start Scan</button>
+          </div>
+          <button class="link-clear" id="scanClearBtn" type="button">Clear</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Footer -->
+  <footer class="footer">
+    <div class="footer-lamps">
+      <span class="footer-lamp" id="footerConn"><span class="dot dot-muted" id="footerDotConn"></span><span id="footerConnText">Connecting</span></span>
+      <span class="footer-lamp"><span class="dot dot-warn" id="footerDotDry"></span><span id="footerDryText">Dry Run</span></span>
+      <span class="footer-lamp"><span class="dot dot-err" id="footerDotLive"></span><span id="footerLiveText">Live Disabled</span></span>
+    </div>
+    <p class="footer-note">
+      PrintMaster is an open-source driver and IPP 2.0 / AirPrint server for Canon MAXIFY MB5150.<br>
+      Self-hosted · Local network · No cloud required.
+    </p>
+  </footer>
+</div>
+
+<!-- Toast Notification Area -->
+<div class="toast-wrap" aria-live="polite" aria-atomic="true">
+  <div class="toast" id="toast" role="status">
+    <div class="toast-title">
+      <span id="toastTitle">PrintMaster</span>
+      <span style="font-size:11px; font-weight:400; color:var(--text-muted);" id="toastCode"></span>
+    </div>
+    <div class="toast-msg" id="toastMsg"></div>
+  </div>
+</div>
+
+<script>
+(function () {
+  const toastEl = document.getElementById('toast');
+  const toastTitle = document.getElementById('toastTitle');
+  const toastMsg = document.getElementById('toastMsg');
+  const toastCode = document.getElementById('toastCode');
+  let toastTimer = null;
+
+  function showToast(title, msg, code = '200 OK', isError = false) {
+    toastTitle.textContent = title;
+    toastMsg.textContent = msg;
+    toastCode.textContent = code;
+    toastEl.style.borderColor = isError ? 'var(--err-edge)' : 'var(--border-btn)';
+    toastEl.style.background = isError ? 'var(--err-bg)' : 'var(--bg-field)';
+    toastEl.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => toastEl.classList.remove('show'), isError ? 4800 : 3200);
+  }
+
+  toastEl.addEventListener('click', () => toastEl.classList.remove('show'));
+
+  async function apiJson(url, opts = {}) {
+    const res = await fetch(url, {
+      headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
+      ...opts,
+    });
+    const text = await res.text();
+    let data = null;
+    try { data = text ? JSON.parse(text) : null; } catch (_) {}
+    return { ok: res.ok, status: res.status, statusText: res.statusText, data, raw: text };
+  }
+
+  function escHtml(s) {
+    return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  }
+
+  function formatBytes(n) {
+    if (n == null) return '—';
+    if (n < 1024) return `${n} B`;
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KiB`;
+    return `${(n / (1024 * 1024)).toFixed(2)} MiB`;
+  }
+
+  function hhmmToInput(s) {
+    if (!s || s.length !== 4) return '22:00';
+    return `${s.slice(0, 2)}:${s.slice(2, 4)}`;
+  }
+
+  function inputToHhmm(s) {
+    return String(s || '').replace(':', '');
+  }
+
+  function renderState(s) {
+    const daemon = s.daemon || {};
+    const tel = s.telemetry || {};
+    const rt = s.runtime || {};
+    const cfg = daemon.printer_config || {};
+    const live = !!daemon.live_mode;
+
+    // Top bar & status cells
+    const model = (tel.device_id && tel.device_id.fields && tel.device_id.fields.MDL) || cfg.name || 'Canon MAXIFY MB5150';
+    const fw = (tel.device_id && tel.device_id.fields && tel.device_id.fields.VER) || '—';
+    const printerOnline = !!tel.printer_reachable;
+    const printerStateText = printerOnline
+      ? ((tel.printer_status && tel.printer_status.status) || 'Online')
+      : (tel.printer_host ? 'Unreachable' : 'No Host');
+
+    document.getElementById('topModel').textContent = model;
+    const topConn = document.getElementById('topConn');
+    topConn.textContent = printerOnline ? printerStateText : printerStateText;
+    topConn.style.color = printerOnline ? 'var(--ok)' : 'var(--warn)';
+    document.getElementById('topFw').textContent = fw !== '—' ? `FW ${fw}` : 'FW —';
+    document.getElementById('topIppUri').textContent = cfg.printer_uri || '—';
+
+    const badge = document.getElementById('modeBadge');
+    badge.textContent = live ? 'Live Mode' : 'Dry Run';
+    badge.classList.toggle('live', live);
+
+    const dotConn = document.getElementById('dotConn');
+    dotConn.className = `dot ${printerOnline ? 'dot-ok' : 'dot-warn'}`;
+    document.getElementById('statConn').textContent = printerOnline ? printerStateText : (tel.printer_error || printerStateText);
+    document.getElementById('statFw').textContent = fw;
+    document.getElementById('statDry').textContent = live ? 'Bypassed' : 'Enabled';
+    document.getElementById('dotDry').className = `dot ${live ? 'dot-muted' : 'dot-warn'}`;
+    document.getElementById('statLive').textContent = live ? 'Enabled' : 'Disabled';
+    document.getElementById('dotLive').className = `dot ${live ? 'dot-ok' : 'dot-err'}`;
+    document.getElementById('statLocalIpp').textContent = (cfg.printer_uri || '').replace(/^ipp:\/\//, '') || '—';
+    document.getElementById('statLanHost').textContent = tel.printer_host || 'Auto / None';
+
+    // Footer lamps
+    document.getElementById('footerDotConn').className = `dot ${printerOnline ? 'dot-ok' : 'dot-warn'}`;
+    document.getElementById('footerConnText').textContent = printerOnline ? `Printer ${printerStateText}` : 'Printer Offline';
+    document.getElementById('footerDotDry').className = `dot ${live ? 'dot-muted' : 'dot-warn'}`;
+    document.getElementById('footerDryText').textContent = live ? 'Dry Run Off' : 'Dry Run Active';
+    document.getElementById('footerDotLive').className = `dot ${live ? 'dot-ok' : 'dot-err'}`;
+    document.getElementById('footerLiveText').textContent = live ? 'Live Hardware Enabled' : 'Live Hardware Disabled';
+
+    // Ink levels (live IVEC markers preferred, fallback to IPP runtime markers)
+    const inkGrid = document.getElementById('inkGrid');
+    const liveMarkers = tel.printer_status && tel.printer_status.markers && tel.printer_status.markers.length
+      ? tel.printer_status.markers
+      : null;
+    if (liveMarkers) {
+      inkGrid.innerHTML = liveMarkers.map(m => {
+        const col = String(m.color || '').toUpperCase();
+        let cls = 'readout-k';
+        let label = col;
+        if (col === 'C') { cls = 'readout-c'; label = 'Cyan'; }
+        else if (col === 'M') { cls = 'readout-m'; label = 'Magenta'; }
+        else if (col === 'Y') { cls = 'readout-y'; label = 'Yellow'; }
+        else { cls = 'readout-k'; label = 'Black'; }
+        const lvl = m.level != null ? `${m.level}%` : '?%';
+        if (m.level != null && m.level <= 15) cls = 'readout-low';
+        return `<div class="ink-item">
+          <span class="readout ${cls}">${escHtml(lvl)}</span>
+          <span class="ink-cap">${escHtml(label)}</span>
+          <span class="ink-code">${escHtml(m.model || m.tca || '—')}</span>
+        </div>`;
+      }).join('');
+    } else if (rt.markers && rt.markers.length) {
+      inkGrid.innerHTML = rt.markers.map(m => {
+        const name = String(m.name || '');
+        const cls = name.includes('Cyan') ? 'readout-c' : name.includes('Magenta') ? 'readout-m' : name.includes('Yellow') ? 'readout-y' : 'readout-k';
+        const lvl = m.level >= 0 ? `${m.level}%` : 'N/A';
+        return `<div class="ink-item">
+          <span class="readout ${cls}">${escHtml(lvl)}</span>
+          <span class="ink-cap">${escHtml(name)}</span>
+          <span class="ink-code">${escHtml(m.supply_type || 'ink')}</span>
+        </div>`;
+      }).join('');
+    }
+
+    // Trays
+    const trayGrid = document.getElementById('trayGrid');
+    const trays = (tel.printer_status && tel.printer_status.trays) || [];
+    if (trays.length > 0) {
+      trayGrid.innerHTML = trays.map(t => {
+        const size = t.paper_size || 'unknown';
+        const kind = t.paper_type || 'unknown';
+        return `<div class="tray-item">
+          <span class="readout readout-ok">${escHtml(t.input_bin)}</span>
+          <span class="tray-meta">${escHtml(size)} · ${escHtml(kind)}</span>
+        </div>`;
+      }).join('');
+    } else {
+      trayGrid.innerHTML = `<div class="tray-item">
+        <span class="readout readout-warn">Default</span>
+        <span class="tray-meta">${escHtml(rt.media_ready || 'iso_a4_210x297mm')} · ${escHtml(rt.media_type_ready || 'stationery')}</span>
+      </div>`;
+    }
+
+    // Hydrate Device Settings form from live printer telemetry if available
+    const ms = tel.printer_status && tel.printer_status.settings;
+    if (ms) {
+      if (ms.silent_mode) {
+        const sm = String(ms.silent_mode).toLowerCase();
+        const radio = document.querySelector(`input[name="silentMode"][value="${sm}"]`);
+        if (radio) { radio.checked = true; syncSilentTimeInputs(); }
+      }
+      if (ms.silent_start_time) document.getElementById('silentStart').value = hhmmToInput(ms.silent_start_time);
+      if (ms.silent_end_time) document.getElementById('silentEnd').value = hhmmToInput(ms.silent_end_time);
+      if (ms.dry_level != null) document.getElementById('inkDry').value = String(ms.dry_level);
+      if (ms.paper_gap) document.getElementById('paperGap').value = String(ms.paper_gap).toLowerCase();
+      if (ms.auto_power_on != null) document.getElementById('autoPowerOn').checked = !!ms.auto_power_on;
+      if (ms.auto_power_off_mins !== undefined) {
+        document.getElementById('autoPowerOff').value = ms.auto_power_off_mins == null ? 'off' : String(ms.auto_power_off_mins);
+      }
+      if (ms.prevent_double_feed != null) document.getElementById('preventDouble').checked = !!ms.prevent_double_feed;
+      if (ms.prevent_paper_jam != null) document.getElementById('preventJam').checked = !!ms.prevent_paper_jam;
+      if (ms.ink_detection != null) document.getElementById('inkDetect').checked = !!ms.ink_detection;
+      if (ms.paper_size_detection != null) document.getElementById('paperDetect').checked = !!ms.paper_size_detection;
+    }
+
+    // Scanner sensor pills
+    const scanOk = !!tel.scanner_reachable && tel.scanner_status;
+    const scanPill = document.getElementById('scannerStatePill');
+    const adfPill = document.getElementById('adfStatePill');
+    if (scanOk) {
+      const st = tel.scanner_status.state || 'Unknown';
+      const adf = tel.scanner_status.adf_state || 'Unknown';
+      const stDot = st.toLowerCase() === 'idle' ? 'dot-ok' : 'dot-warn';
+      const adfDot = adf.toLowerCase().includes('loaded') ? 'dot-ok' : 'dot-warn';
+      scanPill.innerHTML = `<span class="dot ${stDot}"></span>Scanner: ${escHtml(st)}`;
+      adfPill.innerHTML = `<span class="dot ${adfDot}"></span>ADF: ${escHtml(adf.replace(/^ScannerAdf/, ''))}`;
+    } else {
+      scanPill.innerHTML = `<span class="dot dot-muted"></span>Scanner: Offline`;
+      adfPill.innerHTML = `<span class="dot dot-muted"></span>ADF: Unavailable`;
+    }
+
+    renderJobs(s.jobs || []);
+    renderScanPages(s.scan_pages || []);
+  }
+
+  function renderJobs(jobs) {
+    const queueBody = document.getElementById('queueBody');
+    const queueTable = document.getElementById('queueTable');
+    const queueEmpty = document.getElementById('queueEmpty');
+    if (!jobs.length) {
+      queueBody.innerHTML = '';
+      queueTable.style.display = 'none';
+      queueEmpty.style.display = 'flex';
+      return;
+    }
+    queueTable.style.display = 'table';
+    queueEmpty.style.display = 'none';
+    queueBody.innerHTML = jobs.map(j => {
+      const st = String(j.state || 'unknown');
+      const terminal = ['completed', 'canceled', 'aborted'].includes(st);
+      const cls = st === 'completed' ? 'printing' : (st === 'processing' || st === 'pending' || st === 'pending_held') ? 'queued' : '';
+      const proto = j.wire_protocol ? `${j.wire_protocol}${j.dry_run ? ' (dry)' : ''}` : (j.ticket && j.ticket.document_format) || '—';
+      const meta = `${j.pages_printed || 0}p · ${formatBytes(j.wire_bytes != null ? j.wire_bytes : j.document_bytes)}`;
+      const action = terminal
+        ? `<span style="font-size:11.5px; color:var(--text-muted);">${escHtml(j.error_message || 'Done')}</span>`
+        : `<button class="btn btn-sm cancel-job" data-job-id="${j.id}" type="button">Cancel</button>`;
+      return `<tr data-job="${j.id}">
+        <td>#${j.id}</td>
+        <td class="job-title">${escHtml((j.ticket && j.ticket.job_name) || 'Job')}</td>
+        <td>${escHtml(proto)}</td>
+        <td><span class="job-state ${cls}">${escHtml(st)}</span></td>
+        <td>${escHtml(meta)}</td>
+        <td>${action}</td>
+      </tr>`;
+    }).join('');
+  }
+
+  function renderScanPages(pages) {
+    const scanResults = document.getElementById('scanResults');
+    if (!pages.length) {
+      scanResults.innerHTML = '<span style="font-size:12px; color:var(--text-muted);">No scanned pages yet.</span>';
+      return;
+    }
+    scanResults.innerHTML = pages.map(p => {
+      const ext = String(p.content_type || '').includes('pdf') ? 'pdf' : 'jpg';
+      return `<a class="scan-result-item" href="${escHtml(p.url)}" target="_blank" rel="noopener" style="text-decoration:none;">
+        Page_${String(p.page_number).padStart(2, '0')}.${ext} <span>${escHtml(formatBytes(p.bytes))}</span>
+      </a>`;
+    }).join('');
+  }
+
+  async function loadState() {
+    const r = await apiJson('/api/state');
+    if (r.ok && r.data) renderState(r.data);
+  }
+
+  // Refresh button (live read-only hardware poll)
+  document.getElementById('refreshBtn').addEventListener('click', async () => {
+    const btn = document.getElementById('refreshBtn');
+    btn.disabled = true;
+    try {
+      const r = await apiJson('/api/refresh', { method: 'POST' });
+      if (r.ok && r.data) {
+        renderState(r.data);
+        const pOk = r.data.telemetry && r.data.telemetry.printer_reachable;
+        const sOk = r.data.telemetry && r.data.telemetry.scanner_reachable;
+        showToast(
+          'Telemetry Refreshed',
+          `Printer: ${pOk ? 'online' : 'unreachable'} · Scanner: ${sOk ? 'online' : 'unreachable'}.`,
+          `${r.status} OK`,
+          !pOk && !sOk
+        );
+      } else {
+        showToast('Refresh Failed', (r.data && r.data.error) || r.statusText, `${r.status}`, true);
+      }
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  // Print Queue cancel + clear
+  document.getElementById('queueBody').addEventListener('click', async (e) => {
+    const btn = e.target.closest('.cancel-job');
+    if (!btn) return;
+    const id = btn.dataset.jobId;
+    const r = await apiJson(`/api/jobs/${id}/cancel`, { method: 'POST' });
+    if (r.ok) {
+      showToast('Job Canceled', `Canceled IPP job #${id}.`, `${r.status} OK`);
+      await loadState();
+    } else {
+      showToast('Cancel Rejected', (r.data && r.data.error) || r.statusText, `${r.status}`, true);
+    }
+  });
+
+  document.getElementById('clearQueueBtn').addEventListener('click', async () => {
+    const r = await apiJson('/api/jobs/clear', { method: 'POST' });
+    if (r.ok && r.data) {
+      renderJobs(r.data.jobs || []);
+      showToast('Queue Cleared', `Cleared ${r.data.removed} completed job(s) from history.`, `${r.status} OK`);
+    } else {
+      showToast('Clear Failed', (r.data && r.data.error) || r.statusText, `${r.status}`, true);
+    }
+  });
+
+  // Test Page (real POST /api/print/test)
+  async function submitTestPrint(execute) {
+    const payload = {
+      protocol: document.getElementById('tpProtocol').value,
+      paper_size: document.getElementById('tpSize').value,
+      media_type: document.getElementById('tpMedia').value,
+      quality: document.getElementById('tpQuality').value,
+      halftone: 'bayer',
+      mono: document.getElementById('tpMono').checked,
+      duplex: document.getElementById('tpDuplex').checked ? 'long-edge' : 'off',
+      execute,
+    };
+    const r = await apiJson('/api/print/test', { method: 'POST', body: JSON.stringify(payload) });
+    if (r.ok && r.data) {
+      await loadState();
+      showToast(
+        execute ? 'Test Page Printed' : 'Test Page Rendered (Dry Run)',
+        `Job #${r.data.id} · ${r.data.wire_protocol} · ${formatBytes(r.data.wire_bytes)} (${r.data.pages_printed}p).`,
+        `${r.status} OK`
+      );
+    } else {
+      showToast('Test Print Rejected', (r.data && r.data.error) || r.statusText, `${r.status}`, true);
+    }
+  }
+
+  document.getElementById('tpPreviewBtn').addEventListener('click', () => submitTestPrint(false));
+  document.getElementById('testPrintForm').addEventListener('submit', (e) => {
+    e.preventDefault();
+    submitTestPrint(true);
+  });
+
+  // Maintenance (real POST /api/maintenance)
+  const maintOp = document.getElementById('maintOp');
+  const maintWire = document.getElementById('maintWireOutput');
+  let selectedInkGroup = 'all';
+
+  function formatFramesText(frames) {
+    return (frames || []).map((f, i) => {
+      const head = `[${i + 1}] ${f.kind} (${f.bytes} B)`;
+      const body = f.hex ? `${f.text}\nhex: ${f.hex}` : f.text;
+      return `${head}\n${body}`;
+    }).join('\n\n');
+  }
+
+  async function runMaintenance(execute, silentToast = false) {
+    const payload = { op: maintOp.value, group: selectedInkGroup, execute };
+    const r = await apiJson('/api/maintenance', { method: 'POST', body: JSON.stringify(payload) });
+    if (r.ok && r.data) {
+      maintWire.textContent = formatFramesText(r.data.frames);
+      if (!silentToast) {
+        showToast(
+          execute ? 'Maintenance Dispatched' : 'Wire Preview Ready',
+          `${r.data.op} (${r.data.group}) · ${r.data.frames.length} IVEC/BJL frame(s).`,
+          `${r.status} OK`
+        );
+      }
+    } else {
+      showToast('Maintenance Error', (r.data && r.data.error) || r.statusText, `${r.status}`, true);
+    }
+  }
+
+  maintOp.addEventListener('change', () => runMaintenance(false, true));
+  document.getElementById('inkGroupChips').addEventListener('click', (e) => {
+    const chip = e.target.closest('.chip');
+    if (!chip) return;
+    document.querySelectorAll('#inkGroupChips .chip').forEach(c => c.classList.remove('active'));
+    chip.classList.add('active');
+    selectedInkGroup = chip.dataset.group;
+    runMaintenance(false, true);
+  });
+  document.getElementById('maintPreviewBtn').addEventListener('click', () => runMaintenance(false, false));
+  document.getElementById('maintRunBtn').addEventListener('click', () => runMaintenance(true, false));
+
+  // Device Settings (real POST /api/settings)
+  const silentTimes = document.getElementById('silentTimes');
+  const silentStart = document.getElementById('silentStart');
+  const silentEnd = document.getElementById('silentEnd');
+  const settingsWire = document.getElementById('settingsWireOutput');
+
+  function syncSilentTimeInputs() {
+    const checked = document.querySelector('input[name="silentMode"]:checked');
+    const isSched = checked && checked.value === 'scheduled';
+    silentStart.disabled = !isSched;
+    silentEnd.disabled = !isSched;
+    silentTimes.style.opacity = isSched ? '1' : '0.45';
+  }
+
+  document.querySelectorAll('input[name="silentMode"]').forEach(radio => {
+    radio.addEventListener('change', syncSilentTimeInputs);
+  });
+
+  async function submitSettings(execute) {
+    const silentMode = (document.querySelector('input[name="silentMode"]:checked') || {}).value || 'off';
+    const payload = {
+      silent_mode: silentMode,
+      silent_start: silentMode === 'scheduled' ? inputToHhmm(silentStart.value) : null,
+      silent_end: silentMode === 'scheduled' ? inputToHhmm(silentEnd.value) : null,
+      dry_level: Number(document.getElementById('inkDry').value),
+      paper_gap: document.getElementById('paperGap').value,
+      auto_power_on: document.getElementById('autoPowerOn').checked,
+      auto_power_off: document.getElementById('autoPowerOff').value,
+      prevent_double_feed: document.getElementById('preventDouble').checked,
+      prevent_paper_jam: document.getElementById('preventJam').checked,
+      ink_detection: document.getElementById('inkDetect').checked,
+      paper_size_detection: document.getElementById('paperDetect').checked,
+      execute,
+    };
+    const r = await apiJson('/api/settings', { method: 'POST', body: JSON.stringify(payload) });
+    if (r.ok && r.data) {
+      settingsWire.style.display = 'block';
+      settingsWire.textContent = formatFramesText(r.data.frames);
+      showToast(
+        execute ? 'Settings Applied' : 'Settings Wire Preview',
+        `${r.data.settings.length} Canon MSI setting(s) encoded in ${r.data.frames.length} frame(s).`,
+        `${r.status} OK`
+      );
+    } else {
+      showToast('Settings Rejected', (r.data && r.data.error) || r.statusText, `${r.status}`, true);
+    }
+  }
+
+  document.getElementById('previewSettingsBtn').addEventListener('click', () => submitSettings(false));
+  document.getElementById('saveSettingsBtn').addEventListener('click', () => submitSettings(true));
+
+  // Scanner (real POST /api/scan + POST /api/scan/clear)
+  const xmlOverlay = document.getElementById('scanXmlOverlay');
+  const previewTabLabel = document.getElementById('previewTabLabel');
+  const scanRegionPreset = document.getElementById('scanRegionPreset');
+  const scanW = document.getElementById('scanW');
+  const scanH = document.getElementById('scanH');
+
+  scanRegionPreset.addEventListener('change', () => {
+    const custom = scanRegionPreset.value === 'custom';
+    scanW.disabled = !custom;
+    scanH.disabled = !custom;
+  });
+
+  function buildScanPayload(execute) {
+    const region = scanRegionPreset.value === 'custom'
+      ? `mm:${scanW.value}x${scanH.value}`
+      : scanRegionPreset.value;
+    return {
+      source: document.getElementById('scanSource').value,
+      dpi: Number(document.getElementById('scanDpi').value),
+      color: document.getElementById('scanColor').value,
+      format: document.getElementById('scanFormat').value,
+      region,
+      intent: 'document',
+      compression: Number(document.getElementById('scanComp').value),
+      sharpen: Number(document.getElementById('scanSharpen').value),
+      execute,
+    };
+  }
+
+  document.getElementById('scanXmlBtn').addEventListener('click', async () => {
+    const r = await apiJson('/api/scan', {
+      method: 'POST',
+      body: JSON.stringify(buildScanPayload(false)),
+    });
+    if (r.ok && r.data) {
+      xmlOverlay.textContent = r.data.request_xml;
+      xmlOverlay.classList.add('visible');
+      previewTabLabel.textContent = 'eSCL XML';
+      showToast('eSCL Settings Valid', `Validated ${r.data.settings.dpi} DPI ${r.data.settings.source} scan XML.`, `${r.status} OK`);
+    } else {
+      showToast('Invalid Scan Settings', (r.data && r.data.error) || r.statusText, `${r.status}`, true);
+    }
+  });
+
+  document.getElementById('scanStartBtn').addEventListener('click', async () => {
+    const r = await apiJson('/api/scan', {
+      method: 'POST',
+      body: JSON.stringify(buildScanPayload(true)),
+    });
+    if (r.ok && r.data) {
+      await loadState();
+      showToast('Scan Complete', `Transferred ${r.data.pages.length} page(s) over eSCL v2.5.`, `${r.status} OK`);
+    } else {
+      showToast('Scan Rejected', (r.data && r.data.error) || r.statusText, `${r.status}`, true);
+    }
+  });
+
+  document.getElementById('scanClearBtn').addEventListener('click', async () => {
+    const r = await apiJson('/api/scan/clear', { method: 'POST' });
+    xmlOverlay.classList.remove('visible');
+    previewTabLabel.textContent = 'Preview';
+    if (r.ok && r.data) {
+      renderScanPages(r.data.scan_pages || []);
+      showToast('Scanner Cleared', `Cleared ${r.data.removed} stored page(s) and closed XML preview.`, `${r.status} OK`);
+    }
+  });
+
+  // Boot: load live state + real maintenance preview
+  loadState();
+  runMaintenance(false, true);
+})();
+</script>
+</body>
+</html>

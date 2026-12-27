@@ -106,3 +106,28 @@
 **Revisit if:** Another Canon model requires HTTPS eSCL with legacy TLS ciphers, or Phase 5 consolidates all HTTP clients behind one shared transport.
 
 ---
+
+## 2026-12-27 — Phase 5 IPP 2.0 Server, HTTP Server (`axum`), and mDNS-SD (`mdns-sd`)
+**Decided by:** Agent  
+**Chosen:**
+1. **IPP 2.0 binary codec & printer engine (`libs/ipp-server`):** Pure-Rust RFC 8010/8011 implementation inside our workspace (`serde` + `thiserror` only) supporting full `1setOf` multi-value attributes, `resolution`, `rangeOfInteger`, and nested `begCollection`/`memberAttrName`/`endCollection` (required for IPP Everywhere / AirPrint `media-col-default` / `media-col-ready` / `media-col-database`).
+2. **HTTP Server (`apps/printmasterd`):** `axum 0.8` (`MIT`) + `tokio 1` (`MIT`, minimal `rt-multi-thread`, `macros`, `net`, `signal` features).
+3. **mDNS-SD / Bonjour (`apps/printmasterd`):** `mdns-sd 0.23` (`Apache-2.0 OR MIT`, `default-features = false` pure Rust) advertising `_ipp._tcp` (with `_universal._sub._ipp._tcp` AirPrint subtype) and optional `--no-mdns` flag for isolated testing.
+
+**Alternatives:**
+- `ipp 8.0` (`MIT/Apache-2.0`) or `ipp-printer-app 0.10` for IPP server framing.
+- `tiny_http 0.12` (`MIT OR Apache-2.0`) for synchronous HTTP serving.
+- `zeroconf 0.18` (C Bonjour/Avahi FFI bindings) for mDNS advertisement.
+
+**Why:**
+- `ipp 8.0` is primarily an IPP client library; implementing RFC 8010/8011 directly in `libs/ipp-server` is compact (~700 lines), zero-unsafe, gives exact control over IPP Everywhere / AirPrint collection attributes and status codes, and is verified live against Apple's `/usr/bin/ipptool`.
+- `axum 0.8` + `tokio 1` cleanly serves chunked `application/ipp` print uploads alongside our companion REST JSON API and static Web UI, while isolating blocking BJNP/CHMP/eSCL hardware I/O in `tokio::task::spawn_blocking`.
+- `mdns-sd 0.23` is pure Rust, dual-licensed `Apache-2.0 OR MIT`, supports DNS-SD subtypes and TXT records directly, and avoids C/FFI Bonjour SDK build issues (`zeroconf` lacks clear license metadata and requires C bindings).
+
+**Trade-offs:**
+- `axum` + `tokio` increases `printmasterd` compile time relative to `tiny_http`, though all core protocol libraries (`/libs/*`) remain runtime-independent and fast to compile.
+- Maintaining our own RFC 8010 codec means we own edge-case compatibility (mitigated by strict round-trip unit tests and real `ipptool` validation).
+
+**Revisit if:** macOS AirPrint requires TLS/IPPS (`_ipps._tcp`) with a locally trusted certificate or `dns-sd` native daemon registration on systems where UDP 5353 port sharing is restricted.
+
+---

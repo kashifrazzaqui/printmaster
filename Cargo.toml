@@ -6,7 +6,9 @@ members = [
     "libs/pwg-raster",
     "libs/bjraster3",
     "libs/escl",
+    "libs/ipp-server",
     "apps/printmaster-cli",
+    "apps/printmasterd",
 ]
 
 [workspace.package]
@@ -17,14 +19,17 @@ license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 anyhow = "1"
+axum = "0.8"
 clap = { version = "4", features = ["derive"] }
 if-addrs = "0.16"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp"] }
+mdns-sd = { version = "0.23", default-features = false }
 nusb = "0.2"
 roxmltree = "0.21"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal"] }
 ureq = { version = "3.6", default-features = false }
 
 printmaster-transport = { path = "libs/transport" }
@@ -32,3 +37,4 @@ printmaster-ivec = { path = "libs/ivec" }
 printmaster-pwg-raster = { path = "libs/pwg-raster" }
 printmaster-bjraster3 = { path = "libs/bjraster3" }
 printmaster-escl = { path = "libs/escl" }
+printmaster-ipp-server = { path = "libs/ipp-server" }
