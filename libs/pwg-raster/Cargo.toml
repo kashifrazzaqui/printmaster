@@ -3,7 +3,7 @@ name = "printmaster-pwg-raster"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "PWG Raster v2 (PWG 5102.4) encoder/decoder, Canon MAXIFY MB5150 media catalog, image transforms, and test-page renderer"
 
 [dependencies]

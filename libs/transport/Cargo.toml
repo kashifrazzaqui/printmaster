@@ -3,7 +3,7 @@ name = "printmaster-transport"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "Canon BJNP/BJNP2/BJNPe, CHMP HTTP, and USB Printer Class transports for PrintMaster"
 
 [dependencies]

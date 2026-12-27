@@ -3,7 +3,7 @@ name = "printmaster-ipp-server"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "Pure-Rust RFC 8010/8011 IPP 2.0 / IPP Everywhere server engine for Canon MAXIFY MB5150"
 
 [dependencies]

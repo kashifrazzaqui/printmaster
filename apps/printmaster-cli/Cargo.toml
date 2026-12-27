@@ -3,7 +3,7 @@ name = "printmaster-cli"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "CLI for inspecting, configuring, and maintaining Canon MAXIFY MB5150 printers"
 
 [[bin]]

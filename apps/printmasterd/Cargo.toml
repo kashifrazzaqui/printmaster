@@ -3,7 +3,7 @@ name = "printmasterd"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "IPP 2.0 / IPP Everywhere / AirPrint Printer Application daemon and companion Web UI for Canon MAXIFY MB5150"
 
 [[bin]]

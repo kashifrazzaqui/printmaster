@@ -3,7 +3,7 @@ name = "printmaster-ivec"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "Canon IVEC XML, BSCCe status telemetry, and BJL maintenance/settings codec"
 
 [dependencies]

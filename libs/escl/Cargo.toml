@@ -3,7 +3,7 @@ name = "printmaster-escl"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "eSCL v2.5 (AirScan) scanner client for the Canon MAXIFY MB5150"
 
 [dependencies]
