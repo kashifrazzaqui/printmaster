@@ -671,6 +671,7 @@ dependencies = [
  "printmaster-escl",
  "printmaster-ivec",
  "printmaster-pwg-raster",
+ "printmaster-scan-pipeline",
  "printmaster-transport",
  "serde",
  "serde_json",
@@ -712,6 +713,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "printmaster-scan-pipeline"
+version = "0.1.0"
+dependencies = [
+ "image",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "printmaster-transport"
 version = "0.1.0"
 dependencies = [
@@ -735,6 +746,7 @@ dependencies = [
  "printmaster-ipp-server",
  "printmaster-ivec",
  "printmaster-pwg-raster",
+ "printmaster-scan-pipeline",
  "printmaster-transport",
  "serde",
  "serde_json",

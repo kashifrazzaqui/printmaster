@@ -1,0 +1,13 @@
+[package]
+name = "printmaster-scan-pipeline"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Scanned document post-processing: blank-page filtering, auto-deskew, contrast cleanup, offline macOS Vision OCR, and lossless searchable PDF assembly"
+
+[dependencies]
+image.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

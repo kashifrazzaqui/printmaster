@@ -321,6 +321,47 @@ fn parse_f64_pair(rest: &str, full: &str) -> Result<(f64, f64), EsclError> {
     Ok((w, h))
 }
 
+/// eSCL `<pwg:ContentType>` values advertised by Canon MB5150.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScanContentType {
+    Photo,
+    Text,
+    TextAndPhoto,
+    Halftone,
+    Thru,
+    Auto,
+}
+
+impl ScanContentType {
+    /// Exact eSCL XML token.
+    pub const fn as_wire(self) -> &'static str {
+        match self {
+            Self::Photo => "Photo",
+            Self::Text => "Text",
+            Self::TextAndPhoto => "TextAndPhoto",
+            Self::Halftone => "Halftone",
+            Self::Thru => "Thru",
+            Self::Auto => "Auto",
+        }
+    }
+
+    /// Parse an eSCL XML token or CLI alias.
+    pub fn from_name(s: &str) -> Result<Self, EsclError> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "photo" => Ok(Self::Photo),
+            "text" => Ok(Self::Text),
+            "textandphoto" | "text-and-photo" | "mixed" => Ok(Self::TextAndPhoto),
+            "halftone" => Ok(Self::Halftone),
+            "thru" => Ok(Self::Thru),
+            "auto" => Ok(Self::Auto),
+            other => Err(EsclError::InvalidSetting(format!(
+                "unknown content type {other:?} (expected auto, text, photo, text-and-photo, halftone, or thru)"
+            ))),
+        }
+    }
+}
+
 /// Complete eSCL scan job parameters sent in `POST /eSCL/ScanJobs`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScanSettings {
@@ -344,6 +385,12 @@ pub struct ScanSettings {
     pub sharpen: Option<u32>,
     /// Emit `<scan:DocumentFormatExt>` alongside `<pwg:DocumentFormat>` (advertised by MB5150).
     pub include_document_format_ext: bool,
+    /// Enable hardware `BackgroundReduction` (bleed-through / paper-tint suppression on MB5150).
+    #[serde(default)]
+    pub background_reduction: bool,
+    /// Optional `<pwg:ContentType>` hint (`Auto`, `Text`, `Photo`, `TextAndPhoto`).
+    #[serde(default)]
+    pub content_type: Option<ScanContentType>,
 }
 
 impl ScanSettings {
@@ -360,6 +407,8 @@ impl ScanSettings {
             compression_factor: Some(1),
             sharpen: Some(0),
             include_document_format_ext: true,
+            background_reduction: false,
+            content_type: None,
         }
     }
 }

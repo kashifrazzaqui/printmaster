@@ -21,6 +21,7 @@ printmaster-escl.workspace = true
 printmaster-ipp-server.workspace = true
 printmaster-ivec.workspace = true
 printmaster-pwg-raster.workspace = true
+printmaster-scan-pipeline.workspace = true
 printmaster-transport.workspace = true
 serde.workspace = true
 serde_json.workspace = true

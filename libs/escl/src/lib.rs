@@ -11,9 +11,9 @@ pub mod xml;
 pub use client::{ActiveScanJob, DEFAULT_MAX_PAGE_BYTES, ESCL_DEFAULT_PORT, ESCL_DEFAULT_ROOT, EsclClient};
 pub use error::EsclError;
 pub use types::{
-    DiscreteResolution, InputSourceCaps, IntRangeSupport, ScanColorMode, ScanFormat, ScanIntent,
-    ScanJobInfo, ScanRegion, ScanSettings, ScanSource, ScannedPage, ScannerCapabilities,
-    ScannerStatus,
+    DiscreteResolution, InputSourceCaps, IntRangeSupport, ScanColorMode, ScanContentType,
+    ScanFormat, ScanIntent, ScanJobInfo, ScanRegion, ScanSettings, ScanSource, ScannedPage,
+    ScannerCapabilities, ScannerStatus,
 };
 pub use xml::{
     NS_PWG, NS_SCAN, build_scan_settings_xml, parse_scanner_capabilities, parse_scanner_status,

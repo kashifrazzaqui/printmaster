@@ -349,6 +349,18 @@ pub fn validate_scan_settings(
         }
     }
 
+    if settings.background_reduction
+        && !caps.supported_media_types.is_empty()
+        && !caps
+            .supported_media_types
+            .iter()
+            .any(|m| m.eq_ignore_ascii_case("BackgroundReduction"))
+    {
+        return Err(EsclError::InvalidSetting(
+            "scanner does not advertise BackgroundReduction media type".to_string(),
+        ));
+    }
+
     Ok(())
 }
 
@@ -414,6 +426,15 @@ pub fn build_scan_settings_xml(settings: &ScanSettings) -> Result<String, EsclEr
     }
     if let Some(sh) = settings.sharpen {
         xml.push_str(&format!("<scan:Sharpen>{sh}</scan:Sharpen>"));
+    }
+    if let Some(ct) = settings.content_type {
+        xml.push_str(&format!(
+            "<pwg:ContentType>{}</pwg:ContentType>",
+            ct.as_wire()
+        ));
+    }
+    if settings.background_reduction {
+        xml.push_str("<scan:MediaType>BackgroundReduction</scan:MediaType>");
     }
     xml.push_str("</scan:ScanSettings>");
     Ok(xml)

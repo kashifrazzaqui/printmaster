@@ -161,3 +161,14 @@
 **Revisit if:** Future Canon firmware rejects `sGray` or `SendData(JPEG)` on specific specialty photo paper types.
 
 ---
+
+
+## 2026-12-27 — Smart Scan Pipeline (`libs/scan-pipeline`): Pure-Rust Lossless PDF + Native macOS Vision OCR
+**Decided by:** User  
+**Chosen:** Build `libs/scan-pipeline` with zero new external crates (reusing workspace `image 0.25`, `serde`, `serde_json`, `thiserror`), implementing blank-page detection, coarse-to-fine projection-profile auto-deskew, contrast cleanup, pure-Rust PDF 1.4 lossless `/DCTDecode` JPEG assembly with invisible selectable text layer (`3 Tr`), and offline macOS Apple Vision OCR (`VNRecognizeTextRequest`) via a cached compiled Swift helper (`~/Library/Caches/PrintMaster/vision-ocr-v1`) with bounded timeouts and graceful degradation.  
+**Alternatives:** (1) `lopdf` / `printpdf` + Tesseract (`leptess` / `tesseract` CLI) / OCRmyPDF (Python); (2) `pdf-writer` (`MIT OR Apache-2.0`) + CoreGraphics Objective-C FFI bindings.  
+**Why:** Pulling raw scanner JPEGs over eSCL lets us embed unmodified pages verbatim into `/DCTDecode` PDF XObjects with zero generation loss, and Apple's built-in Vision framework runs fast offline OCR on Apple Silicon with zero Homebrew/Tesseract/Python dependencies. Writing our minimal PDF 1.4 writer (~200 lines) avoids heavy font/PDF-editing crates while guaranteeing clean xref tables and accurate Vision bounding-box text alignment.  
+**Trade-offs:** Standard PDF Type 1 `/Helvetica` `/WinAnsiEncoding` handles ASCII and Latin-1 searchable text cleanly; non-Latin scripts (CJK/Arabic) would later require embedding a CID/TrueType font or UTF-16BE ToUnicode CMap. Non-macOS hosts degrade gracefully (`OcrStatus::Unavailable`) while still producing merged blank-filtered PDFs.  
+**Revisit if:** Full Unicode (CJK/Cyrillic/Arabic) searchable PDF text layers or Linux/Windows offline OCR backends are needed.
+
+---

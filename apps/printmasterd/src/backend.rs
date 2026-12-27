@@ -9,8 +9,12 @@ use printmaster_bjraster3::{
     encode_job as encode_bj_job,
 };
 use printmaster_escl::{
-    EsclClient, ScanColorMode, ScanFormat, ScanIntent, ScanRegion, ScanSettings, ScanSource,
-    ScannerCapabilities, ScannerStatus, build_scan_settings_xml, validate_scan_settings,
+    EsclClient, ScanColorMode, ScanContentType, ScanFormat, ScanIntent, ScanRegion, ScanSettings,
+    ScanSource, ScannerCapabilities, ScannerStatus, build_scan_settings_xml,
+    validate_scan_settings,
+};
+use printmaster_scan_pipeline::{
+    OcrStatus, RawScanPage, ScanPipelineOptions, process_scanned_pages,
 };
 use printmaster_ipp_server::{
     IppPrinterEngine, IppPrinterState, JobDispatchRequest, JobDispatchResult, MarkerSupply,
@@ -40,6 +44,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Maximum scanned pages retained in daemon RAM for preview/download.
 const MAX_STORED_SCAN_PAGES: usize = 32;
+/// Maximum combined PDF scan bundles retained in daemon RAM for download.
+const MAX_STORED_SCAN_DOCS: usize = 16;
 /// Maximum raw JPEG size eligible for direct IVEC `SendData(JPEG)` passthrough (MB5150 advertises 12 MiB).
 const MAX_JPEG_PASSTHROUGH_BYTES: usize = 12 * 1024 * 1024;
 /// Minimum interval between asynchronous early-wake probes triggered by `Create-Job`.
@@ -115,6 +121,40 @@ pub struct ScanPageSummary {
     pub content_type: String,
     pub bytes: usize,
     pub url: String,
+    #[serde(default)]
+    pub skew_deg: f32,
+    #[serde(default)]
+    pub deskewed: bool,
+    #[serde(default)]
+    pub ocr_chars: usize,
+}
+
+/// Combined multi-page PDF document produced by the smart scan pipeline.
+#[derive(Debug, Clone)]
+pub struct StoredScanDocument {
+    pub id: u64,
+    pub created_at_unix: u64,
+    pub filename: String,
+    pub page_count: usize,
+    pub dropped_blank_pages: Vec<u32>,
+    pub ocr_status: OcrStatus,
+    pub ocr_text: String,
+    pub bytes: Vec<u8>,
+}
+
+/// JSON summary of a stored merged PDF scan document.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScanDocumentSummary {
+    pub id: u64,
+    pub created_at_unix: u64,
+    pub filename: String,
+    pub page_count: usize,
+    pub dropped_blank_pages: Vec<u32>,
+    pub ocr_status: OcrStatus,
+    pub ocr_chars: usize,
+    pub ocr_preview: String,
+    pub bytes: usize,
+    pub url: String,
 }
 
 /// Request payload for `POST /api/maintenance`.
@@ -184,10 +224,24 @@ pub struct ScanRequest {
     pub region: String,
     #[serde(default = "default_scan_intent")]
     pub intent: String,
+    #[serde(default)]
+    pub content_type: Option<String>,
     #[serde(default = "default_scan_compression")]
     pub compression: u32,
     #[serde(default)]
     pub sharpen: u32,
+    #[serde(default)]
+    pub background_reduction: bool,
+    #[serde(default)]
+    pub drop_blank: bool,
+    #[serde(default)]
+    pub deskew: bool,
+    #[serde(default)]
+    pub enhance_contrast: bool,
+    #[serde(default)]
+    pub ocr: bool,
+    #[serde(default)]
+    pub merge_pdf: bool,
     #[serde(default)]
     pub execute: bool,
 }
@@ -222,6 +276,10 @@ pub struct ScanResponse {
     pub settings: ScanSettings,
     pub request_xml: String,
     pub pages: Vec<ScanPageSummary>,
+    pub dropped_blank_pages: Vec<u32>,
+    pub ocr_status: OcrStatus,
+    pub ocr_preview: String,
+    pub document: Option<ScanDocumentSummary>,
 }
 
 /// Error returned by backend API operations with an appropriate HTTP status code.
@@ -266,6 +324,7 @@ pub struct CanonBackend {
     config: BackendConfig,
     telemetry: RwLock<TelemetrySnapshot>,
     scan_pages: RwLock<(u64, VecDeque<StoredScanPage>)>,
+    scan_docs: RwLock<(u64, VecDeque<StoredScanDocument>)>,
     last_wake_attempt: Mutex<Option<Instant>>,
 }
 
@@ -279,6 +338,7 @@ impl CanonBackend {
             config,
             telemetry: RwLock::new(initial),
             scan_pages: RwLock::new((1, VecDeque::new())),
+            scan_docs: RwLock::new((1, VecDeque::new())),
             last_wake_attempt: Mutex::new(None),
         }
     }
@@ -305,10 +365,30 @@ impl CanonBackend {
                         content_type: p.content_type.clone(),
                         bytes: p.bytes.len(),
                         url: format!("/api/scan/pages/{}", p.id),
+                        skew_deg: 0.0,
+                        deskewed: false,
+                        ocr_chars: 0,
                     })
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    pub fn list_scan_documents(&self) -> Vec<ScanDocumentSummary> {
+        self.scan_docs
+            .read()
+            .map(|guard| guard.1.iter().rev().map(doc_to_summary).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn get_scan_document(&self, id: u64) -> Option<StoredScanDocument> {
+        self.scan_docs
+            .read()
+            .ok()?
+            .1
+            .iter()
+            .find(|d| d.id == id)
+            .cloned()
     }
 
     pub fn get_scan_page(&self, id: u64) -> Option<StoredScanPage> {
@@ -322,12 +402,16 @@ impl CanonBackend {
     }
 
     pub fn clear_scan_pages(&self) -> usize {
-        let Ok(mut guard) = self.scan_pages.write() else {
-            return 0;
-        };
-        let n = guard.1.len();
-        guard.1.clear();
-        n
+        let mut removed = 0usize;
+        if let Ok(mut guard) = self.scan_pages.write() {
+            removed += guard.1.len();
+            guard.1.clear();
+        }
+        if let Ok(mut guard) = self.scan_docs.write() {
+            removed += guard.1.len();
+            guard.1.clear();
+        }
+        removed
     }
 
     /// Poll live read-only BJNP printer status and eSCL scanner status/capabilities,
@@ -522,31 +606,53 @@ impl CanonBackend {
         })
     }
 
-    /// Preview eSCL `<scan:ScanSettings>` XML or execute a live eSCL scan and store resulting pages.
+    /// Preview eSCL `<scan:ScanSettings>` XML or execute a live eSCL scan with optional
+    /// blank-page filtering, auto-deskew, contrast cleanup, Vision OCR, and merged searchable PDF.
     pub fn handle_scan(&self, req: &ScanRequest) -> Result<ScanResponse, BackendApiError> {
         let source =
             ScanSource::from_name(&req.source).map_err(|e| BackendApiError::bad_request(e.to_string()))?;
         let color_mode = ScanColorMode::from_name(&req.color)
             .map_err(|e| BackendApiError::bad_request(e.to_string()))?;
-        let format =
+        let requested_format =
             ScanFormat::from_name(&req.format).map_err(|e| BackendApiError::bad_request(e.to_string()))?;
         let intent =
             ScanIntent::from_name(&req.intent).map_err(|e| BackendApiError::bad_request(e.to_string()))?;
+        let content_type = req
+            .content_type
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(ScanContentType::from_name)
+            .transpose()
+            .map_err(|e| BackendApiError::bad_request(e.to_string()))?;
         let max_b = ScanRegion::mb5150_max(source);
         let region = ScanRegion::from_name(&req.region, max_b.width, max_b.height)
             .map_err(|e| BackendApiError::bad_request(e.to_string()))?;
+
+        let use_pipeline = req.drop_blank
+            || req.deskew
+            || req.enhance_contrast
+            || req.ocr
+            || req.merge_pdf;
+        // Pull raw lossless JPEGs from eSCL when host post-processing / merged searchable PDF is active.
+        let wire_format = if use_pipeline {
+            ScanFormat::Jpeg
+        } else {
+            requested_format
+        };
 
         let settings = ScanSettings {
             version: "2.5".to_string(),
             source,
             dpi: req.dpi,
             color_mode,
-            format,
+            format: wire_format,
             intent: Some(intent),
             region,
             compression_factor: Some(req.compression),
             sharpen: Some(req.sharpen),
             include_document_format_ext: true,
+            background_reduction: req.background_reduction,
+            content_type,
         };
 
         let cached_caps = self.telemetry().scanner_capabilities;
@@ -562,6 +668,10 @@ impl CanonBackend {
                 settings,
                 request_xml,
                 pages: vec![],
+                dropped_blank_pages: vec![],
+                ocr_status: OcrStatus::Skipped,
+                ocr_preview: String::new(),
+                document: None,
             });
         }
 
@@ -582,9 +692,73 @@ impl CanonBackend {
             .scan_all(&settings, true)
             .map_err(|e| BackendApiError::unavailable(e.to_string()))?;
 
-        let mut summaries = Vec::with_capacity(scanned.len());
+        if !use_pipeline {
+            let mut summaries = Vec::with_capacity(scanned.len());
+            if let Ok(mut guard) = self.scan_pages.write() {
+                for p in scanned {
+                    let id = guard.0;
+                    guard.0 += 1;
+                    let summary = ScanPageSummary {
+                        id,
+                        page_number: p.page_number,
+                        content_type: p.content_type.clone(),
+                        bytes: p.bytes.len(),
+                        url: format!("/api/scan/pages/{id}"),
+                        skew_deg: 0.0,
+                        deskewed: false,
+                        ocr_chars: 0,
+                    };
+                    guard.1.push_back(StoredScanPage {
+                        id,
+                        page_number: p.page_number,
+                        content_type: p.content_type,
+                        bytes: p.bytes,
+                    });
+                    while guard.1.len() > MAX_STORED_SCAN_PAGES {
+                        guard.1.pop_front();
+                    }
+                    summaries.push(summary);
+                }
+            }
+            return Ok(ScanResponse {
+                dry_run: false,
+                executed: true,
+                settings,
+                request_xml,
+                pages: summaries,
+                dropped_blank_pages: vec![],
+                ocr_status: OcrStatus::Skipped,
+                ocr_preview: String::new(),
+                document: None,
+            });
+        }
+
+        let raw_inputs: Vec<RawScanPage> = scanned
+            .into_iter()
+            .map(|p| RawScanPage {
+                page_number: p.page_number,
+                content_type: p.content_type,
+                bytes: p.bytes,
+            })
+            .collect();
+        let wants_pdf = req.merge_pdf || requested_format == ScanFormat::Pdf;
+        let processed = process_scanned_pages(
+            &raw_inputs,
+            &ScanPipelineOptions {
+                drop_blank: req.drop_blank,
+                deskew: req.deskew,
+                enhance_contrast: req.enhance_contrast,
+                ocr: req.ocr,
+                merge_pdf: wants_pdf,
+                dpi: settings.dpi,
+                ..ScanPipelineOptions::default()
+            },
+        )
+        .map_err(|e| BackendApiError::internal(e.to_string()))?;
+
+        let mut summaries = Vec::with_capacity(processed.pages.len());
         if let Ok(mut guard) = self.scan_pages.write() {
-            for p in scanned {
+            for p in &processed.pages {
                 let id = guard.0;
                 guard.0 += 1;
                 let summary = ScanPageSummary {
@@ -593,12 +767,15 @@ impl CanonBackend {
                     content_type: p.content_type.clone(),
                     bytes: p.bytes.len(),
                     url: format!("/api/scan/pages/{id}"),
+                    skew_deg: p.metrics.skew_deg,
+                    deskewed: p.metrics.deskewed,
+                    ocr_chars: p.ocr_text.len(),
                 };
                 guard.1.push_back(StoredScanPage {
                     id,
                     page_number: p.page_number,
-                    content_type: p.content_type,
-                    bytes: p.bytes,
+                    content_type: p.content_type.clone(),
+                    bytes: p.bytes.clone(),
                 });
                 while guard.1.len() > MAX_STORED_SCAN_PAGES {
                     guard.1.pop_front();
@@ -607,12 +784,49 @@ impl CanonBackend {
             }
         }
 
+        let ocr_preview: String = processed.full_text.chars().take(400).collect();
+        let doc_summary = if let Some(pdf_bytes) = processed.merged_pdf {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            if let Ok(mut guard) = self.scan_docs.write() {
+                let id = guard.0;
+                guard.0 += 1;
+                let filename = format!("printmaster_scan_{id}.pdf");
+                let stored = StoredScanDocument {
+                    id,
+                    created_at_unix: now,
+                    filename,
+                    page_count: processed.pages.len(),
+                    dropped_blank_pages: processed.dropped_blank_pages.clone(),
+                    ocr_status: processed.ocr_status.clone(),
+                    ocr_text: processed.full_text.clone(),
+                    bytes: pdf_bytes,
+                };
+                let summary = doc_to_summary(&stored);
+                guard.1.push_back(stored);
+                while guard.1.len() > MAX_STORED_SCAN_DOCS {
+                    guard.1.pop_front();
+                }
+                Some(summary)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         Ok(ScanResponse {
             dry_run: false,
             executed: true,
             settings,
             request_xml,
             pages: summaries,
+            dropped_blank_pages: processed.dropped_blank_pages,
+            ocr_status: processed.ocr_status,
+            ocr_preview,
+            document: doc_summary,
         })
     }
 
@@ -1587,6 +1801,21 @@ fn escape_ascii_preview(bytes: &[u8]) -> String {
         }
     }
     out
+}
+
+fn doc_to_summary(d: &StoredScanDocument) -> ScanDocumentSummary {
+    ScanDocumentSummary {
+        id: d.id,
+        created_at_unix: d.created_at_unix,
+        filename: d.filename.clone(),
+        page_count: d.page_count,
+        dropped_blank_pages: d.dropped_blank_pages.clone(),
+        ocr_status: d.ocr_status.clone(),
+        ocr_chars: d.ocr_text.len(),
+        ocr_preview: d.ocr_text.chars().take(400).collect(),
+        bytes: d.bytes.len(),
+        url: format!("/api/scan/documents/{}", d.id),
+    }
 }
 
 fn daemon_ivec_meta(title: &str) -> IvecJobMetadata {

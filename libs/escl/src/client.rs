@@ -299,6 +299,12 @@ impl ActiveScanJob {
                         .to_string();
                     let bytes =
                         read_bounded_body(resp.into_body().into_reader(), self.max_page_bytes)?;
+                    if bytes.is_empty() {
+                        return Err(EsclError::ScannerBusy(
+                            "scanner returned 0 bytes on NextDocument (job canceled at device or no document detected)"
+                                .to_string(),
+                        ));
+                    }
                     self.pages_fetched += 1;
                     return Ok(Some(ScannedPage {
                         page_number: self.pages_fetched,

@@ -3,9 +3,12 @@
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
 use printmaster_escl::{
-    EsclClient, InputSourceCaps, ScanColorMode, ScanFormat, ScanIntent, ScanRegion, ScanSettings,
-    ScanSource, ScannerCapabilities, ScannerStatus, build_scan_settings_xml,
-    validate_scan_settings,
+    EsclClient, InputSourceCaps, ScanColorMode, ScanContentType, ScanFormat, ScanIntent,
+    ScanRegion, ScanSettings, ScanSource, ScannerCapabilities, ScannerStatus,
+    build_scan_settings_xml, validate_scan_settings,
+};
+use printmaster_scan_pipeline::{
+    OcrStatus, RawScanPage, ScanPipelineOptions, process_scanned_pages,
 };
 use serde::Serialize;
 use std::fs;
@@ -36,7 +39,7 @@ pub enum ScanAction {
     },
 
     /// Preview (dry-run by default) or execute a flatbed or single-pass duplex ADF scan.
-    Run(ScanRunArgs),
+    Run(Box<ScanRunArgs>),
 }
 
 #[derive(Debug, Args)]
@@ -73,7 +76,43 @@ pub struct ScanRunArgs {
     #[arg(long, default_value_t = 0)]
     pub sharpen: u32,
 
-    /// Output file path (e.g. `scan.jpg` or `doc.pdf`; multi-page ADF appends `_001`, `_002`, ...).
+    /// Enable hardware BackgroundReduction (suppresses bleed-through & paper tint on MB5150).
+    #[arg(long)]
+    pub background_reduction: bool,
+
+    /// Optional eSCL content type hint (`auto`, `text`, `photo`, `text-and-photo`).
+    #[arg(long)]
+    pub content_type: Option<String>,
+
+    /// Automatically drop blank pages (e.g., blank backs on mixed duplex ADF stacks).
+    #[arg(long)]
+    pub drop_blank: bool,
+
+    /// Automatically straighten crooked pages (`[-5°..+5°]`) while leaving straight pages untouched.
+    #[arg(long)]
+    pub deskew: bool,
+
+    /// Whiten paper background and boost faded text contrast.
+    #[arg(long)]
+    pub enhance_contrast: bool,
+
+    /// Run offline macOS Vision OCR and embed invisible searchable text in the output PDF.
+    #[arg(long)]
+    pub ocr: bool,
+
+    /// Combine all kept pages into a single lossless multi-page PDF at `--output`.
+    #[arg(long)]
+    pub merge_pdf: bool,
+
+    /// Optional path to write extracted OCR plain text alongside the scan.
+    #[arg(long, value_name = "PATH")]
+    pub ocr_text: Option<PathBuf>,
+
+    /// Optional directory to archive raw unmodified scanned pages before post-processing.
+    #[arg(long, value_name = "DIR")]
+    pub raw_dir: Option<PathBuf>,
+
+    /// Output file path (e.g. `scan.jpg` or `doc.pdf`; multi-page non-merged appends `_001`, `_002`, ...).
     #[arg(short, long, value_name = "PATH")]
     pub output: Option<PathBuf>,
 
@@ -121,6 +160,11 @@ struct ScanRunReport {
     settings: ScanSettings,
     request_xml: String,
     pages: Vec<SavedPageSummary>,
+    dropped_blank_pages: Vec<u32>,
+    merged_pdf_path: Option<String>,
+    merged_pdf_bytes: Option<usize>,
+    ocr_status: OcrStatus,
+    ocr_chars: usize,
 }
 
 pub fn run_scan(
@@ -142,7 +186,7 @@ pub fn run_scan(
             cmd_scan_capabilities(ip, http_port, timeout, raw, json_out)
         }
         ScanAction::Run(run_args) => {
-            cmd_scan_run(host, port, http_port, timeout, json_out, run_args, resolve_ip)
+            cmd_scan_run(host, port, http_port, timeout, json_out, *run_args, resolve_ip)
         }
     }
 }
@@ -301,8 +345,21 @@ fn print_source_caps(label: &str, caps: &InputSourceCaps) {
 pub fn build_settings_from_args(args: &ScanRunArgs) -> Result<ScanSettings> {
     let source = ScanSource::from_name(&args.source)?;
     let color_mode = ScanColorMode::from_name(&args.color)?;
-    let format = ScanFormat::from_name(&args.format)?;
+    let needs_jpeg_pipeline =
+        args.drop_blank || args.deskew || args.enhance_contrast || args.ocr || args.merge_pdf;
+    // When host post-processing / merged searchable PDF is requested, pull raw lossless JPEGs
+    // from the scanner so we can inspect/deskew/OCR and embed them losslessly into one PDF.
+    let format = if needs_jpeg_pipeline {
+        ScanFormat::Jpeg
+    } else {
+        ScanFormat::from_name(&args.format)?
+    };
     let intent = ScanIntent::from_name(&args.intent)?;
+    let content_type = args
+        .content_type
+        .as_deref()
+        .map(ScanContentType::from_name)
+        .transpose()?;
     let max_bounds = ScanRegion::mb5150_max(source);
     let region = ScanRegion::from_name(&args.region, max_bounds.width, max_bounds.height)?;
 
@@ -317,6 +374,8 @@ pub fn build_settings_from_args(args: &ScanRunArgs) -> Result<ScanSettings> {
         compression_factor: Some(args.compression),
         sharpen: Some(args.sharpen),
         include_document_format_ext: true,
+        background_reduction: args.background_reduction,
+        content_type,
     };
     validate_scan_settings(&settings, None)?;
     Ok(settings)
@@ -362,6 +421,11 @@ fn cmd_scan_run(
             settings,
             request_xml,
             pages: vec![],
+            dropped_blank_pages: vec![],
+            merged_pdf_path: None,
+            merged_pdf_bytes: None,
+            ocr_status: OcrStatus::Skipped,
+            ocr_chars: 0,
         };
         if json_out {
             println!("{}", serde_json::to_string_pretty(&report)?);
@@ -396,22 +460,111 @@ fn cmd_scan_run(
         .scan_all(&settings, !args.skip_preflight)
         .with_context(|| format!("eSCL scan failed against {ip}:{http_port}"))?;
 
-    let mut saved = Vec::with_capacity(pages.len());
-    for page in &pages {
-        let path = resolve_output_path(
-            &out_base,
-            page.page_number,
-            pages.len(),
-            settings.format.extension(),
-        );
-        fs::write(&path, &page.bytes)
-            .with_context(|| format!("failed to write scanned page to {}", path.display()))?;
-        saved.push(SavedPageSummary {
-            page: page.page_number,
-            content_type: page.content_type.clone(),
-            bytes: page.bytes.len(),
-            output_path: path.display().to_string(),
-        });
+    if let Some(ref raw_dir) = args.raw_dir {
+        fs::create_dir_all(raw_dir)
+            .with_context(|| format!("failed to create raw archive dir {}", raw_dir.display()))?;
+        for p in &pages {
+            let ext = if p.content_type.contains("pdf") {
+                "pdf"
+            } else {
+                "jpg"
+            };
+            let raw_path = raw_dir.join(format!("raw_page_{:03}.{ext}", p.page_number));
+            fs::write(&raw_path, &p.bytes)?;
+        }
+    }
+
+    let wants_pdf = args.merge_pdf
+        || args.format.eq_ignore_ascii_case("pdf")
+        || out_base
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
+    let use_pipeline = args.drop_blank
+        || args.deskew
+        || args.enhance_contrast
+        || args.ocr
+        || args.merge_pdf;
+
+    let mut saved = Vec::new();
+    let mut dropped_blank_pages = Vec::new();
+    let mut merged_pdf_path = None;
+    let mut merged_pdf_bytes = None;
+    let mut ocr_status = OcrStatus::Skipped;
+    let mut ocr_chars = 0usize;
+
+    if use_pipeline {
+        let raw_inputs: Vec<RawScanPage> = pages
+            .iter()
+            .map(|p| RawScanPage {
+                page_number: p.page_number,
+                content_type: p.content_type.clone(),
+                bytes: p.bytes.clone(),
+            })
+            .collect();
+        let pipe_opts = ScanPipelineOptions {
+            drop_blank: args.drop_blank,
+            deskew: args.deskew,
+            enhance_contrast: args.enhance_contrast,
+            ocr: args.ocr,
+            merge_pdf: wants_pdf,
+            dpi: settings.dpi,
+            ..ScanPipelineOptions::default()
+        };
+        let processed = process_scanned_pages(&raw_inputs, &pipe_opts)
+            .context("scan post-processing pipeline failed")?;
+        dropped_blank_pages = processed.dropped_blank_pages;
+        ocr_status = processed.ocr_status;
+        ocr_chars = processed.full_text.len();
+
+        if let Some(ref ocr_path) = args.ocr_text {
+            fs::write(ocr_path, &processed.full_text)
+                .with_context(|| format!("failed to write OCR text to {}", ocr_path.display()))?;
+        }
+
+        if let Some(pdf_bytes) = processed.merged_pdf {
+            fs::write(&out_base, &pdf_bytes)
+                .with_context(|| format!("failed to write merged PDF to {}", out_base.display()))?;
+            merged_pdf_path = Some(out_base.display().to_string());
+            merged_pdf_bytes = Some(pdf_bytes.len());
+            for p in &processed.pages {
+                saved.push(SavedPageSummary {
+                    page: p.page_number,
+                    content_type: p.content_type.clone(),
+                    bytes: p.bytes.len(),
+                    output_path: out_base.display().to_string(),
+                });
+            }
+        } else {
+            for p in &processed.pages {
+                let path = resolve_output_path(&out_base, p.page_number, processed.pages.len(), "jpg");
+                fs::write(&path, &p.bytes)
+                    .with_context(|| format!("failed to write scanned page to {}", path.display()))?;
+                saved.push(SavedPageSummary {
+                    page: p.page_number,
+                    content_type: p.content_type.clone(),
+                    bytes: p.bytes.len(),
+                    output_path: path.display().to_string(),
+                });
+            }
+        }
+    } else {
+        for page in &pages {
+            let path = resolve_output_path(
+                &out_base,
+                page.page_number,
+                pages.len(),
+                settings.format.extension(),
+            );
+            fs::write(&path, &page.bytes)
+                .with_context(|| format!("failed to write scanned page to {}", path.display()))?;
+            saved.push(SavedPageSummary {
+                page: page.page_number,
+                content_type: page.content_type.clone(),
+                bytes: page.bytes.len(),
+                output_path: path.display().to_string(),
+            });
+        }
     }
 
     let report = ScanRunReport {
@@ -422,19 +575,35 @@ fn cmd_scan_run(
         settings,
         request_xml,
         pages: saved,
+        dropped_blank_pages,
+        merged_pdf_path,
+        merged_pdf_bytes,
+        ocr_status,
+        ocr_chars,
     };
 
     if json_out {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
         println!(
-            "Scanned {} page(s) from {ip}:{http_port}:",
-            report.pages.len()
+            "Scanned {} kept page(s) from {ip}:{http_port} (dropped blank: {:?}):",
+            report.pages.len(),
+            report.dropped_blank_pages
         );
-        for p in &report.pages {
+        if let (Some(pdf_p), Some(pdf_b)) = (&report.merged_pdf_path, report.merged_pdf_bytes) {
+            println!("  Combined PDF: {pdf_p} ({pdf_b} bytes)");
+        } else {
+            for p in &report.pages {
+                println!(
+                    "  Page {}: {} ({} bytes) -> {}",
+                    p.page, p.content_type, p.bytes, p.output_path
+                );
+            }
+        }
+        if !matches!(report.ocr_status, OcrStatus::Skipped) {
             println!(
-                "  Page {}: {} ({} bytes) -> {}",
-                p.page, p.content_type, p.bytes, p.output_path
+                "  OCR: {:?} ({} chars extracted)",
+                report.ocr_status, report.ocr_chars
             );
         }
     }
@@ -467,6 +636,15 @@ mod tests {
             intent: "text-and-graphic".to_string(),
             compression: 0,
             sharpen: 1,
+            background_reduction: true,
+            content_type: Some("text".to_string()),
+            drop_blank: false,
+            deskew: false,
+            enhance_contrast: false,
+            ocr: false,
+            merge_pdf: false,
+            ocr_text: None,
+            raw_dir: None,
             output: None,
             page_timeout: 90,
             skip_preflight: false,

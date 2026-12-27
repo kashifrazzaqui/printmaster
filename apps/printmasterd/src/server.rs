@@ -2,8 +2,8 @@
 //! and the embedded companion Web UI (`GET /`).
 
 use crate::backend::{
-    BackendApiError, CanonBackend, MaintenanceRequest, ScanPageSummary, ScanRequest,
-    SettingsRequest, TelemetrySnapshot, WireProtocol,
+    BackendApiError, CanonBackend, MaintenanceRequest, ScanDocumentSummary, ScanPageSummary,
+    ScanRequest, SettingsRequest, TelemetrySnapshot, WireProtocol,
 };
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, State};
@@ -50,6 +50,7 @@ struct FullStateResponse {
     telemetry: TelemetrySnapshot,
     jobs: Vec<IppJobRecord>,
     scan_pages: Vec<ScanPageSummary>,
+    scan_documents: Vec<ScanDocumentSummary>,
 }
 
 #[derive(Debug, Serialize)]
@@ -112,6 +113,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/scan", post(api_scan))
         .route("/api/scan/clear", post(api_clear_scans))
         .route("/api/scan/pages/{id}", get(api_get_scan_page))
+        .route("/api/scan/documents/{id}", get(api_get_scan_document))
         .layer(DefaultBodyLimit::max(MAX_IPP_BODY_BYTES))
         .with_state(state)
 }
@@ -180,6 +182,7 @@ fn build_full_state(state: &AppState) -> FullStateResponse {
         telemetry: state.backend.telemetry(),
         jobs: state.engine.list_jobs(),
         scan_pages: state.backend.list_scan_pages(),
+        scan_documents: state.backend.list_scan_documents(),
     }
 }
 
@@ -431,7 +434,30 @@ async fn api_clear_scans(State(state): State<AppState>) -> Json<serde_json::Valu
     Json(serde_json::json!({
         "removed": removed,
         "scan_pages": state.backend.list_scan_pages(),
+        "scan_documents": state.backend.list_scan_documents(),
     }))
+}
+
+async fn api_get_scan_document(State(state): State<AppState>, Path(id): Path<u64>) -> Response {
+    let Some(doc) = state.backend.get_scan_document(id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(ApiErrorBody {
+                error: format!("scanned document {id} not found"),
+            }),
+        )
+            .into_response();
+    };
+    let mut resp = Response::new(axum::body::Body::from(doc.bytes));
+    *resp.status_mut() = StatusCode::OK;
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/pdf"),
+    );
+    if let Ok(cd) = HeaderValue::from_str(&format!("attachment; filename=\"{}\"", doc.filename)) {
+        resp.headers_mut().insert(header::CONTENT_DISPOSITION, cd);
+    }
+    resp
 }
 
 async fn api_get_scan_page(State(state): State<AppState>, Path(id): Path<u64>) -> Response {

@@ -6,6 +6,7 @@ members = [
     "libs/pwg-raster",
     "libs/bjraster3",
     "libs/escl",
+    "libs/scan-pipeline",
     "libs/ipp-server",
     "apps/printmaster-cli",
     "apps/printmasterd",
@@ -37,4 +38,5 @@ printmaster-ivec = { path = "libs/ivec" }
 printmaster-pwg-raster = { path = "libs/pwg-raster" }
 printmaster-bjraster3 = { path = "libs/bjraster3" }
 printmaster-escl = { path = "libs/escl" }
+printmaster-scan-pipeline = { path = "libs/scan-pipeline" }
 printmaster-ipp-server = { path = "libs/ipp-server" }
