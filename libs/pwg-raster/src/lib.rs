@@ -4,6 +4,8 @@
 //! See [`docs/protocols/ivec-pwg-raster.md`](../../docs/protocols/ivec-pwg-raster.md) for the
 //! verified wire specification and `cups_page_header2_t` byte layout.
 
+pub mod booklet;
+pub mod coverage;
 pub mod error;
 pub mod header;
 pub mod media;
@@ -12,6 +14,8 @@ pub mod packbits;
 pub mod test_page;
 pub mod transform;
 
+pub use booklet::{BookletSpread, impose_booklet, plan_booklet_spreads, rotate_90_ccw, rotate_90_cw};
+pub use coverage::{InkCoverageEstimate, aggregate_job_coverage, estimate_page_ink_coverage};
 pub use error::PwgError;
 pub use header::{
     CUPS_ORDER_CHUNKED, PWG_HEADER_LEN, PWG_SYNC_MAGIC, PwgColorSpace, PwgPageHeader,

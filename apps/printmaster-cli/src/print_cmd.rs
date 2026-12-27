@@ -16,7 +16,8 @@ use printmaster_ivec::{
 use printmaster_pwg_raster::{
     DuplexRotationPolicy, MediaType, PaperSize, PwgColorSpace, PwgPageHeader, PwgPrintQuality,
     RasterImage, decode_document, encode_document, encode_single_page, fit_to_canvas,
-    render_test_page, rotate_180, to_neutral_srgb, to_sgray, to_srgb, validate_media_combination,
+    impose_booklet, render_test_page, rotate_180, to_neutral_srgb, to_sgray, to_srgb,
+    validate_media_combination,
 };
 use printmaster_transport::bjnp::BJNP_PRINT_PORT;
 use printmaster_transport::{
@@ -73,6 +74,10 @@ pub struct PrintArgs {
     /// Duplex mode (`off`, `long-edge`, `short-edge`). Supported only on plain A4/Letter.
     #[arg(long, value_enum, default_value_t = CliDuplex::Off)]
     pub duplex: CliDuplex,
+
+    /// Folded saddle-stitch booklet imposition (2-up half-size pages ordered for folding in half; forces long-edge duplex).
+    #[arg(long)]
+    pub booklet: bool,
 
     /// Number of collated copies (`1..=99`).
     #[arg(long, default_value_t = 1)]
@@ -636,6 +641,10 @@ fn load_source_pages(
         }
     };
 
+    if args.booklet {
+        base_pages = impose_booklet(&base_pages, canvas_w, canvas_h)?;
+    }
+
     // Expand collated copies (`*cupsManualCopies: True` on MB5150).
     let mut expanded: Vec<RasterImage> = Vec::with_capacity(base_pages.len() * args.copies as usize);
     for copy_idx in 0..args.copies {
@@ -654,7 +663,14 @@ fn load_source_pages(
 pub fn prepare_print_job(args: &PrintArgs) -> Result<PreparedPrintJob> {
     let paper_size = PaperSize::from_name(&args.paper_size)?;
     let media_type = MediaType::from_name(&args.media_type)?;
-    let duplex_mode: DuplexMode = args.duplex.into();
+    let duplex_mode: DuplexMode = if args.booklet {
+        if matches!(args.duplex, CliDuplex::ShortEdge) {
+            bail!("--booklet requires long-edge duplex (cannot combine with --duplex short-edge)");
+        }
+        DuplexMode::LongEdge
+    } else {
+        args.duplex.into()
+    };
     let (canvas_w, canvas_h) =
         validate_media_combination(paper_size, media_type, duplex_mode.is_enabled())?;
     let wire_cs: PwgColorSpace = args.colorspace.into();
@@ -730,7 +746,14 @@ pub fn prepare_bj_print_job(args: &PrintArgs) -> Result<PreparedBjJob> {
     let paper_size = PaperSize::from_name(&args.paper_size)?;
     let media = BjMediaType::from_name(&args.media_type)?;
     let quality = args.quality.to_bj();
-    let duplex: BjDuplexMode = args.duplex.into();
+    let duplex: BjDuplexMode = if args.booklet {
+        if matches!(args.duplex, CliDuplex::ShortEdge) {
+            bail!("--booklet requires long-edge duplex (cannot combine with --duplex short-edge)");
+        }
+        BjDuplexMode::LongEdge
+    } else {
+        args.duplex.into()
+    };
     let halftone: HalftoneAlgorithm = args.halftone.into();
 
     let mode = BjPageMode::resolve(paper_size, media, quality, args.mono, duplex.is_enabled())?;
@@ -1045,6 +1068,7 @@ mod tests {
             colorspace: CliColorSpace::Srgb,
             quality: CliPrintQuality::Normal,
             duplex: CliDuplex::LongEdge,
+            booklet: false,
             copies: 1,
             output: None,
             output_wire: None,
@@ -1387,6 +1411,7 @@ mod tests {
             colorspace: CliColorSpace::Srgb,
             quality: CliPrintQuality::Auto,
             duplex: CliDuplex::Off,
+            booklet: false,
             copies: 1,
             output: Some(pwg_path.clone()),
             output_wire: None,
@@ -1410,5 +1435,19 @@ mod tests {
         assert_eq!(reloaded.pages[0].raw_pixels, job.pages[0].raw_pixels);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn should_impose_5_page_booklet_into_4_long_edge_duplex_sides() {
+        let mut args = sample_args_test_page();
+        args.pages = 5;
+        args.duplex = CliDuplex::Off;
+        args.booklet = true;
+        args.colorspace = CliColorSpace::Sgray;
+        let job = prepare_print_job(&args).unwrap();
+        // 5 logical pages pad to 8 -> 2 folded sheets -> 4 printed sides in LongEdge duplex.
+        assert_eq!(job.pages.len(), 4);
+        assert_eq!(job.ivec_config.duplex, DuplexMode::LongEdge);
+        assert!(job.pages[0].header.duplex);
     }
 }

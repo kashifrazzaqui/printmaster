@@ -2,10 +2,12 @@
 //! and the embedded companion Web UI (`GET /`).
 
 use crate::backend::{
-    AutomationsUpdateRequest, BackendApiError, CanonBackend, CopyRequest, MaintenanceRequest,
-    NozzleConfigRequest, NozzleStripRequest, ScanDocumentSummary, ScanPageSummary, ScanRequest,
-    SettingsRequest, TelemetrySnapshot, WireProtocol,
+    AutomationsUpdateRequest, BackendApiError, CanonBackend, CopyRequest, FilePrintRequest,
+    MaintenanceRequest, NozzleConfigRequest, NozzleStripRequest, ReleaseJobRequest,
+    ScanDocumentSummary, ScanPageSummary, ScanRequest, SettingsRequest, TelemetrySnapshot,
+    WireProtocol,
 };
+use crate::history::HistoryAnalytics;
 use crate::state::{AdfAutoScanConfig, NotificationConfig, NozzleGuardianStatus};
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, State};
@@ -51,12 +53,14 @@ struct FullStateResponse {
     runtime: PrinterRuntimeState,
     telemetry: TelemetrySnapshot,
     jobs: Vec<IppJobRecord>,
+    held_job_ids: Vec<i32>,
     scan_pages: Vec<ScanPageSummary>,
     scan_documents: Vec<ScanDocumentSummary>,
     nozzle_guardian: NozzleGuardianStatus,
     adf_auto_scan: AdfAutoScanConfig,
     notifications: NotificationConfig,
     hold_mode: bool,
+    history: HistoryAnalytics,
 }
 
 #[derive(Debug, Serialize)]
@@ -113,7 +117,13 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/jobs", get(api_get_jobs))
         .route("/api/jobs/clear", post(api_clear_jobs))
         .route("/api/jobs/{id}/cancel", post(api_cancel_job))
+        .route("/api/jobs/{id}/preview", get(api_job_preview))
+        .route("/api/jobs/{id}/pages/{page}", get(api_job_page_png))
+        .route("/api/jobs/{id}/release", post(api_release_job))
         .route("/api/print/test", post(api_print_test))
+        .route("/api/print/file", post(api_print_file))
+        .route("/api/history", get(api_get_history))
+        .route("/metrics", get(api_metrics))
         .route("/api/maintenance", post(api_maintenance))
         .route("/api/settings", post(api_settings))
         .route("/api/scan", post(api_scan))
@@ -194,12 +204,14 @@ fn build_full_state(state: &AppState) -> FullStateResponse {
         runtime: state.engine.runtime_state(),
         telemetry: state.backend.telemetry(),
         jobs: state.engine.list_jobs(),
+        held_job_ids: state.backend.list_held_job_ids(),
         scan_pages: state.backend.list_scan_pages(),
         scan_documents: state.backend.list_scan_documents(),
         nozzle_guardian: ng,
         adf_auto_scan: pers.adf_auto_scan,
         notifications: pers.notifications,
         hold_mode: pers.hold_mode,
+        history: state.backend.history_analytics(),
     }
 }
 
@@ -549,6 +561,86 @@ async fn api_test_notification(State(state): State<AppState>) -> Json<serde_json
     Json(serde_json::json!({ "sent": sent }))
 }
 
+async fn api_job_preview(State(state): State<AppState>, Path(id): Path<i32>) -> Response {
+    match state.backend.get_held_job_preview(id) {
+        Some(prev) => (StatusCode::OK, Json(prev)).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(ApiErrorBody {
+                error: format!("no held preview available for job {id}"),
+            }),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_job_page_png(
+    State(state): State<AppState>,
+    Path((id, page_seg)): Path<(i32, String)>,
+) -> Response {
+    let num_str = page_seg.strip_suffix(".png").unwrap_or(&page_seg);
+    let Ok(page_num) = num_str.parse::<usize>() else {
+        return api_error_response(BackendApiError::bad_request(format!(
+            "invalid page index {page_seg:?}"
+        )));
+    };
+    let Some(bytes) = state.backend.get_held_job_page_png(id, page_num) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(ApiErrorBody {
+                error: format!("page {page_num} thumbnail not found for job {id}"),
+            }),
+        )
+            .into_response();
+    };
+    let mut resp = Response::new(axum::body::Body::from(bytes));
+    *resp.status_mut() = StatusCode::OK;
+    resp.headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static("image/png"));
+    resp
+}
+
+async fn api_release_job(
+    State(state): State<AppState>,
+    Path(id): Path<i32>,
+    Json(req): Json<ReleaseJobRequest>,
+) -> Response {
+    let backend = Arc::clone(&state.backend);
+    let engine = Arc::clone(&state.engine);
+    match tokio::task::spawn_blocking(move || backend.release_held_job(&engine, id, &req)).await {
+        Ok(Ok(rec)) => (StatusCode::OK, Json(rec)).into_response(),
+        Ok(Err(e)) => api_error_response(e),
+        Err(e) => api_error_response(BackendApiError::internal(e.to_string())),
+    }
+}
+
+async fn api_print_file(
+    State(state): State<AppState>,
+    Json(req): Json<FilePrintRequest>,
+) -> Response {
+    let backend = Arc::clone(&state.backend);
+    match tokio::task::spawn_blocking(move || backend.handle_file_print(&req)).await {
+        Ok(Ok(resp)) => (StatusCode::OK, Json(resp)).into_response(),
+        Ok(Err(e)) => api_error_response(e),
+        Err(e) => api_error_response(BackendApiError::internal(e.to_string())),
+    }
+}
+
+async fn api_get_history(State(state): State<AppState>) -> Json<HistoryAnalytics> {
+    Json(state.backend.history_analytics())
+}
+
+async fn api_metrics(State(state): State<AppState>) -> Response {
+    let body = state.backend.render_prometheus_metrics(&state.engine);
+    let mut resp = Response::new(axum::body::Body::from(body));
+    *resp.status_mut() = StatusCode::OK;
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+    );
+    resp
+}
+
 fn api_error_response(err: BackendApiError) -> Response {
     let code = StatusCode::from_u16(err.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     (code, Json(ApiErrorBody { error: err.message })).into_response()
@@ -815,6 +907,114 @@ mod tests {
             let av: serde_json::Value =
                 serde_json::from_str(&r_auto.body_mut().read_to_string().unwrap()).unwrap();
             assert_eq!(av["hold_mode"], true);
+
+            // 10. Hold-Mode end-to-end: submit a real PNG Print-Job via IPP -> pauses as PendingHeld ->
+            //     fetch preview JSON + PNG thumbnail -> release as folded booklet -> Completed!
+            let img = image::RgbImage::from_pixel(40, 60, image::Rgb([30, 120, 210]));
+            let mut png_buf = Vec::new();
+            image::DynamicImage::ImageRgb8(img)
+                .write_to(
+                    &mut std::io::Cursor::new(&mut png_buf),
+                    image::ImageFormat::Png,
+                )
+                .unwrap();
+
+            let mut op_g = IppAttributeGroup::new(tag::OPERATION_ATTRIBUTES);
+            op_g.push(IppAttribute::new(
+                "attributes-charset",
+                IppValue::Charset("utf-8".to_string()),
+            ));
+            op_g.push(IppAttribute::new(
+                "attributes-natural-language",
+                IppValue::NaturalLanguage("en".to_string()),
+            ));
+            op_g.push(IppAttribute::new(
+                "printer-uri",
+                IppValue::Uri(format!("{base_c}/ipp/print")),
+            ));
+            op_g.push(IppAttribute::new(
+                "job-name",
+                IppValue::Name("Held Booklet Preview".to_string()),
+            ));
+            op_g.push(IppAttribute::new(
+                "document-format",
+                IppValue::MimeMediaType("image/png".to_string()),
+            ));
+            let hold_req = IppRequest {
+                version_major: 2,
+                version_minor: 0,
+                operation_id: op::PRINT_JOB,
+                request_id: 202,
+                groups: vec![op_g],
+                document_data: png_buf.clone(),
+            };
+            let mut r_hold = agent_c
+                .post(&format!("{base_c}/ipp/print"))
+                .header("Content-Type", "application/ipp")
+                .send(hold_req.encode().unwrap().as_slice())
+                .unwrap();
+            assert_eq!(r_hold.status().as_u16(), 200);
+            let hold_resp = IppResponse::decode(&r_hold.body_mut().read_to_vec().unwrap()).unwrap();
+            let held_id = hold_resp.groups_by_tag(tag::JOB_ATTRIBUTES)[0]
+                .get_i32("job-id")
+                .unwrap();
+            assert_eq!(
+                hold_resp.groups_by_tag(tag::JOB_ATTRIBUTES)[0].get_i32("job-state"),
+                Some(IppJobState::PendingHeld as i32)
+            );
+
+            // Preview metadata + PNG thumbnail must be served cleanly.
+            let mut r_prev = agent_c
+                .get(&format!("{base_c}/api/jobs/{held_id}/preview"))
+                .call()
+                .unwrap();
+            assert_eq!(r_prev.status().as_u16(), 200);
+            let pv: serde_json::Value =
+                serde_json::from_str(&r_prev.body_mut().read_to_string().unwrap()).unwrap();
+            assert_eq!(pv["page_count"], 1);
+            assert!(pv["coverage"]["estimated_cost_usd"].as_f64().unwrap() > 0.0);
+
+            let mut r_png = agent_c
+                .get(&format!("{base_c}/api/jobs/{held_id}/pages/1.png"))
+                .call()
+                .unwrap();
+            assert_eq!(r_png.status().as_u16(), 200);
+            let thumb = r_png.body_mut().read_to_vec().unwrap();
+            assert!(thumb.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+            // Release the held job as a folded booklet in dry-run mode!
+            let mut r_rel = agent_c
+                .post(&format!("{base_c}/api/jobs/{held_id}/release"))
+                .header("Content-Type", "application/json")
+                .send(br#"{"mono":true,"booklet":true,"execute":false}"#.as_slice())
+                .unwrap();
+            assert_eq!(r_rel.status().as_u16(), 200);
+            let rel_job: IppJobRecord =
+                serde_json::from_str(&r_rel.body_mut().read_to_string().unwrap()).unwrap();
+            assert_eq!(rel_job.state, IppJobState::Completed);
+            assert_eq!(rel_job.pages_printed, 2); // 1 sheet = front + back
+            assert_eq!(rel_job.wire_protocol.as_deref(), Some("pwg-booklet"));
+
+            // Preview buffer must be freed after release (404).
+            let r_gone = agent_c
+                .get(&format!("{base_c}/api/jobs/{held_id}/preview"))
+                .call()
+                .unwrap();
+            assert_eq!(r_gone.status().as_u16(), 404);
+
+            // 11. GET /api/history & GET /metrics return valid analytics and Prometheus exposition.
+            let mut r_hist = agent_c.get(&format!("{base_c}/api/history")).call().unwrap();
+            assert_eq!(r_hist.status().as_u16(), 200);
+            let hv: serde_json::Value =
+                serde_json::from_str(&r_hist.body_mut().read_to_string().unwrap()).unwrap();
+            assert!(hv["total_jobs"].as_u64().unwrap() >= 2);
+
+            let mut r_met = agent_c.get(&format!("{base_c}/metrics")).call().unwrap();
+            assert_eq!(r_met.status().as_u16(), 200);
+            let metrics_txt = r_met.body_mut().read_to_string().unwrap();
+            assert!(metrics_txt.contains("printmaster_up 1"));
+            assert!(metrics_txt.contains("printmaster_hold_mode 1"));
+            assert!(metrics_txt.contains("printmaster_nozzle_idle_days{channel=\"BK\"}"));
         })
         .await
         .unwrap();

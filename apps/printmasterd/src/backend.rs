@@ -4,6 +4,7 @@
 //! maintenance (IVEC + BJL), persistent device settings (IVEC + BJL MSI), and
 //! eSCL v2.5 scanning to the workspace protocol crates without stubs or faked state.
 
+use crate::history::{HistoryAnalytics, HistoryStore};
 use crate::notify::MacNotifier;
 use crate::state::{
     AdfAutoScanConfig, NotificationConfig, NozzleGuardianStatus, PersistentDaemonState,
@@ -19,8 +20,9 @@ use printmaster_escl::{
     validate_scan_settings,
 };
 use printmaster_ipp_server::{
-    IppPrinterEngine, IppPrinterState, JobDispatchRequest, JobDispatchResult, MarkerSupply,
-    PrintDispatcher, PrinterRuntimeState,
+    IppJobRecord, IppJobState, IppPrinterEngine, IppPrinterState, JobDispatchRequest,
+    JobDispatchResult, JobTicket, MarkerSupply, PrintDispatcher, PrinterRuntimeState,
+    status as ipp_status,
 };
 use printmaster_ivec::{
     DeviceSetting, DuplexMode, FeederSource, InkGroup, IvecJobMetadata, MaintenanceCommand,
@@ -31,10 +33,11 @@ use printmaster_ivec::{
     build_start_job, parse_operation_response, parse_status_response,
 };
 use printmaster_pwg_raster::{
-    DuplexRotationPolicy, MediaType, NOZZLE_STRIP_SLOTS, PaperSize, PwgColorSpace, PwgPageHeader,
-    PwgPrintQuality, RasterImage, decode_packbits_plane, encode_single_page, into_fitted,
-    into_rotated_180, into_sgray, into_srgb, reframe_raw_pwg_page, render_nozzle_micro_strip,
-    split_pwg_pages, validate_media_combination,
+    DuplexRotationPolicy, InkCoverageEstimate, MediaType, NOZZLE_STRIP_SLOTS, PaperSize,
+    PwgColorSpace, PwgPageHeader, PwgPrintQuality, RasterImage, aggregate_job_coverage,
+    decode_packbits_plane, encode_single_page, estimate_page_ink_coverage, impose_booklet,
+    into_fitted, into_rotated_180, into_sgray, into_srgb, reframe_raw_pwg_page,
+    render_nozzle_micro_strip, split_pwg_pages, validate_media_combination,
 };
 use printmaster_scan_pipeline::{
     OcrStatus, RawScanPage, ScanPipelineOptions, process_scanned_pages,
@@ -43,7 +46,8 @@ use printmaster_transport::{
     BjnpClient, DeviceId, JobMetadata, PrinterSession, RAW_TCP_PRINT_PORT, RawTcpSession,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
+use std::fmt::Write as _;
 use std::fs;
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
@@ -54,6 +58,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const MAX_STORED_SCAN_PAGES: usize = 32;
 /// Maximum combined PDF scan bundles retained in daemon RAM for download.
 const MAX_STORED_SCAN_DOCS: usize = 16;
+/// Maximum paused Hold-Mode print jobs retained in RAM simultaneously.
+const MAX_HELD_JOBS: usize = 16;
+/// Maximum thumbnail width in pixels for held-job visual preview.
+const MAX_THUMBNAIL_WIDTH_PX: u32 = 320;
 /// Maximum raw JPEG size eligible for direct IVEC `SendData(JPEG)` passthrough (MB5150 advertises 12 MiB).
 const MAX_JPEG_PASSTHROUGH_BYTES: usize = 12 * 1024 * 1024;
 /// Minimum interval between asynchronous early-wake probes triggered by `Create-Job`.
@@ -388,6 +396,96 @@ pub struct AutomationsUpdateRequest {
     pub hold_mode: Option<bool>,
 }
 
+/// Stored preview + original payload for a paused Hold-Mode IPP job.
+#[derive(Debug, Clone)]
+struct StoredHeldJob {
+    job_id: i32,
+    ticket: JobTicket,
+    document_data: Vec<u8>,
+    created_at_unix: u64,
+    thumbnails_png: Vec<Vec<u8>>,
+    coverage: InkCoverageEstimate,
+}
+
+/// JSON preview returned by `GET /api/jobs/{id}/preview`.
+#[derive(Debug, Clone, Serialize)]
+pub struct HeldJobPreview {
+    pub job_id: i32,
+    pub created_at_unix: u64,
+    pub ticket: JobTicket,
+    pub page_count: usize,
+    pub booklet_sheets_if_folded: usize,
+    pub coverage: InkCoverageEstimate,
+    pub thumbnails: Vec<String>,
+}
+
+/// Request payload for `POST /api/jobs/{id}/release`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ReleaseJobRequest {
+    pub mono: Option<bool>,
+    #[serde(default)]
+    pub booklet: bool,
+    pub copies: Option<u32>,
+    /// Defaults to the daemon's `live_mode` when omitted; setting `true` in dry-run mode returns 403.
+    pub execute: Option<bool>,
+}
+
+/// Request payload for `POST /api/print/file` (direct image/PWG upload + folded booklet builder).
+#[derive(Debug, Clone, Deserialize)]
+pub struct FilePrintRequest {
+    #[serde(default = "default_upload_name")]
+    pub filename: String,
+    #[serde(default = "default_upload_ct")]
+    pub content_type: String,
+    /// One or more base64-encoded files (PNG, JPEG, BMP, or PWG Raster); multiple files concatenate as pages.
+    #[serde(default)]
+    pub files_base64: Vec<String>,
+    /// Single-file convenience alias for `files_base64`.
+    pub data_base64: Option<String>,
+    #[serde(default = "default_copy_paper")]
+    pub paper_size: String,
+    #[serde(default = "default_plain_media")]
+    pub media_type: String,
+    #[serde(default = "default_copy_quality")]
+    pub quality: String,
+    #[serde(default)]
+    pub mono: bool,
+    #[serde(default = "default_copy_duplex")]
+    pub duplex: String,
+    #[serde(default)]
+    pub booklet: bool,
+    #[serde(default = "default_copy_count")]
+    pub copies: u32,
+    #[serde(default)]
+    pub execute: bool,
+}
+
+fn default_upload_name() -> String {
+    "Uploaded Document".to_string()
+}
+fn default_upload_ct() -> String {
+    "image/png".to_string()
+}
+fn default_plain_media() -> String {
+    "plain".to_string()
+}
+
+/// Response payload for `POST /api/print/file`.
+#[derive(Debug, Clone, Serialize)]
+pub struct FilePrintResponse {
+    pub dry_run: bool,
+    pub executed: bool,
+    pub filename: String,
+    pub source_pages: usize,
+    pub printed_sides: usize,
+    pub booklet: bool,
+    pub booklet_sheets: usize,
+    pub mono: bool,
+    pub wire_protocol: String,
+    pub wire_bytes: usize,
+    pub coverage: InkCoverageEstimate,
+}
+
 /// Error returned by backend API operations with an appropriate HTTP status code.
 #[derive(Debug, Clone)]
 pub struct BackendApiError {
@@ -406,6 +504,20 @@ impl BackendApiError {
     pub fn forbidden(msg: impl Into<String>) -> Self {
         Self {
             status: 403,
+            message: msg.into(),
+        }
+    }
+
+    pub fn not_found(msg: impl Into<String>) -> Self {
+        Self {
+            status: 404,
+            message: msg.into(),
+        }
+    }
+
+    pub fn conflict(msg: impl Into<String>) -> Self {
+        Self {
+            status: 409,
             message: msg.into(),
         }
     }
@@ -430,10 +542,12 @@ pub struct CanonBackend {
     config: BackendConfig,
     data_dir: PathBuf,
     persistent: RwLock<PersistentDaemonState>,
+    history: Mutex<HistoryStore>,
     notifier: MacNotifier,
     telemetry: RwLock<TelemetrySnapshot>,
     scan_pages: RwLock<(u64, VecDeque<StoredScanPage>)>,
     scan_docs: RwLock<(u64, VecDeque<StoredScanDocument>)>,
+    held_jobs: RwLock<BTreeMap<i32, StoredHeldJob>>,
     last_wake_attempt: Mutex<Option<Instant>>,
 }
 
@@ -445,6 +559,7 @@ impl CanonBackend {
 
     pub fn with_data_dir(config: BackendConfig, data_dir: PathBuf) -> Self {
         let persistent = PersistentDaemonState::load_from_dir(&data_dir);
+        let history = HistoryStore::load_from_dir(&data_dir);
         let initial = TelemetrySnapshot {
             printer_host: config.printer_ip.map(|ip| ip.to_string()),
             ..TelemetrySnapshot::default()
@@ -453,10 +568,12 @@ impl CanonBackend {
             config,
             data_dir,
             persistent: RwLock::new(persistent),
+            history: Mutex::new(history),
             notifier: MacNotifier::new(),
             telemetry: RwLock::new(initial),
             scan_pages: RwLock::new((1, VecDeque::new())),
             scan_docs: RwLock::new((1, VecDeque::new())),
+            held_jobs: RwLock::new(BTreeMap::new()),
             last_wake_attempt: Mutex::new(None),
         }
     }
@@ -627,6 +744,9 @@ impl CanonBackend {
             let rt = map_printer_status_to_ipp(st);
             engine.update_runtime_state(rt);
             self.evaluate_telemetry_alerts(st);
+            if let Ok(mut hist) = self.history.lock() {
+                hist.record_telemetry(st, now);
+            }
         }
 
         let snap = TelemetrySnapshot {
@@ -1197,9 +1317,22 @@ impl CanonBackend {
         )
         .map_err(BackendApiError::unavailable)?;
 
+        let copy_cov = estimate_pages_coverage(&base_rasters, req.mono);
         self.mutate_persistent(|st| {
             st.nozzle_guardian.record_print(req.mono, now_unix_secs());
         });
+        if let Ok(mut hist) = self.history.lock() {
+            hist.record_job(
+                now_unix_secs(),
+                format!("Photocopy ({})", req.source),
+                total_pages as u32,
+                req.mono,
+                false,
+                "pwg".to_string(),
+                false,
+                Some(copy_cov),
+            );
+        }
         let notif = self.persistent_state().notifications;
         if notif.enabled && notif.on_job_complete {
             self.notifier.send_dedup(
@@ -1312,6 +1445,558 @@ impl CanonBackend {
             next_slot,
             wire_bytes,
             status,
+        })
+    }
+
+    /// List IDs of currently paused Hold-Mode jobs with previews ready.
+    pub fn list_held_job_ids(&self) -> Vec<i32> {
+        self.held_jobs
+            .read()
+            .map(|g| g.keys().copied().collect())
+            .unwrap_or_default()
+    }
+
+    /// Fetch JSON preview metadata (thumbnails URL list + CMYK ink coverage/cost) for a held job.
+    pub fn get_held_job_preview(&self, job_id: i32) -> Option<HeldJobPreview> {
+        let guard = self.held_jobs.read().ok()?;
+        let held = guard.get(&job_id)?;
+        let page_count = held.thumbnails_png.len();
+        let thumbnails = (1..=page_count)
+            .map(|n| format!("/api/jobs/{job_id}/pages/{n}.png"))
+            .collect();
+        Some(HeldJobPreview {
+            job_id: held.job_id,
+            created_at_unix: held.created_at_unix,
+            ticket: held.ticket.clone(),
+            page_count,
+            booklet_sheets_if_folded: page_count.div_ceil(4),
+            coverage: held.coverage,
+            thumbnails,
+        })
+    }
+
+    /// Fetch 1-indexed PNG thumbnail bytes for a held job.
+    pub fn get_held_job_page_png(&self, job_id: i32, page_1based: usize) -> Option<Vec<u8>> {
+        if page_1based == 0 {
+            return None;
+        }
+        let guard = self.held_jobs.read().ok()?;
+        let held = guard.get(&job_id)?;
+        held.thumbnails_png.get(page_1based - 1).cloned()
+    }
+
+    /// Release a paused Hold-Mode job, applying optional monochrome, copy-count, or saddle-stitch
+    /// folded booklet imposition overrides before dispatching.
+    pub fn release_held_job(
+        &self,
+        engine: &IppPrinterEngine,
+        job_id: i32,
+        req: &ReleaseJobRequest,
+    ) -> Result<IppJobRecord, BackendApiError> {
+        let allow_live = match req.execute {
+            Some(true) if !self.config.live_mode => {
+                return Err(BackendApiError::forbidden(
+                    "daemon is running in safe dry-run mode (restart with --live to release live prints)",
+                ));
+            }
+            Some(v) => v,
+            None => self.config.live_mode,
+        };
+
+        let held = self
+            .held_jobs
+            .read()
+            .ok()
+            .and_then(|g| g.get(&job_id).cloned())
+            .ok_or_else(|| BackendApiError::not_found(format!("no held preview found for job {job_id}")))?;
+
+        let mut ticket = held.ticket.clone();
+        if let Some(mono) = req.mono {
+            ticket.color_mode = if mono {
+                "monochrome".to_string()
+            } else {
+                "color".to_string()
+            };
+        }
+        if let Some(c) = req.copies {
+            ticket.copies = c.clamp(1, 99) as i32;
+        }
+        if req.booklet {
+            ticket.sides = "two-sided-long-edge".to_string();
+        }
+
+        let mono_final = matches!(
+            ticket.color_mode.to_ascii_lowercase().as_str(),
+            "monochrome" | "auto-monochrome" | "process-monochrome" | "bi-level"
+        );
+        let coverage = held.coverage;
+        let booklet = req.booklet;
+        let doc_bytes = held.document_data;
+
+        let res = engine.release_held_job(job_id, |_| {
+            if booklet {
+                let (pages, _) = decode_incoming_document(&ticket.document_format, &doc_bytes)?;
+                self.dispatch_raster_pages(&ticket, pages, true, allow_live)
+            } else {
+                let dispatch_req = JobDispatchRequest {
+                    job_id,
+                    ticket: ticket.clone(),
+                    document_data: doc_bytes,
+                };
+                self.dispatch_with_protocol(
+                    &dispatch_req,
+                    self.config.protocol,
+                    self.config.halftone,
+                    allow_live,
+                )
+            }
+        });
+
+        // Always free held memory once release ran (whether Completed or Aborted).
+        if let Ok(mut guard) = self.held_jobs.write() {
+            guard.remove(&job_id);
+        }
+
+        match res {
+            Ok(rec) => {
+                if rec.state == IppJobState::Completed {
+                    if !rec.dry_run {
+                        self.mutate_persistent(|st| {
+                            st.nozzle_guardian.record_print(mono_final, now_unix_secs());
+                        });
+                        let notif = self.persistent_state().notifications;
+                        if notif.enabled && notif.on_job_complete {
+                            self.notifier.send_dedup(
+                                "print_done",
+                                "Held Print Released",
+                                &format!(
+                                    "{} ({} side(s){})",
+                                    rec.ticket.job_name,
+                                    rec.pages_printed,
+                                    if booklet { ", folded booklet" } else { "" }
+                                ),
+                                Duration::ZERO,
+                            );
+                        }
+                    }
+                    if let Ok(mut hist) = self.history.lock() {
+                        hist.record_job(
+                            now_unix_secs(),
+                            rec.ticket.job_name.clone(),
+                            rec.pages_printed,
+                            mono_final,
+                            booklet,
+                            rec.wire_protocol
+                                .clone()
+                                .unwrap_or_else(|| self.config.protocol.as_str().to_string()),
+                            rec.dry_run,
+                            Some(coverage),
+                        );
+                    }
+                }
+                Ok(rec)
+            }
+            Err((code, msg)) => {
+                if code == ipp_status::CLIENT_NOT_FOUND {
+                    Err(BackendApiError::not_found(msg))
+                } else if code == ipp_status::CLIENT_NOT_POSSIBLE {
+                    Err(BackendApiError::conflict(msg))
+                } else {
+                    Err(BackendApiError::internal(msg))
+                }
+            }
+        }
+    }
+
+    /// Handle direct file upload / Folded Booklet printing from the Companion Web UI.
+    pub fn handle_file_print(&self, req: &FilePrintRequest) -> Result<FilePrintResponse, BackendApiError> {
+        if req.execute && !self.config.live_mode {
+            return Err(BackendApiError::forbidden(
+                "daemon is running in safe dry-run mode (restart with --live to send live prints)",
+            ));
+        }
+
+        let mut b64_inputs = req.files_base64.clone();
+        if let Some(ref single) = req.data_base64 {
+            if !single.trim().is_empty() {
+                b64_inputs.push(single.clone());
+            }
+        }
+        if b64_inputs.is_empty() {
+            return Err(BackendApiError::bad_request(
+                "provide at least one uploaded file (data_base64 or files_base64)",
+            ));
+        }
+
+        let paper_size = PaperSize::from_name(&req.paper_size)
+            .map_err(|e| BackendApiError::bad_request(e.to_string()))?;
+        let media_type = MediaType::from_name(&req.media_type)
+            .map_err(|e| BackendApiError::bad_request(e.to_string()))?;
+        let sides = if req.booklet {
+            "two-sided-long-edge"
+        } else {
+            match req.duplex.trim().to_ascii_lowercase().as_str() {
+                "off" | "one-sided" => "one-sided",
+                "long-edge" | "two-sided-long-edge" => "two-sided-long-edge",
+                "short-edge" | "two-sided-short-edge" => "two-sided-short-edge",
+                other => {
+                    return Err(BackendApiError::bad_request(format!(
+                        "invalid duplex mode {other:?}"
+                    )));
+                }
+            }
+        };
+        let quality_enum = match req.quality.trim().to_ascii_lowercase().as_str() {
+            "draft" => 3,
+            "standard" | "normal" | "auto" => 4,
+            "fine" | "best" | "high" => 5,
+            other => {
+                return Err(BackendApiError::bad_request(format!(
+                    "invalid quality {other:?}"
+                )));
+            }
+        };
+
+        let mut source_pages = Vec::new();
+        for b64 in &b64_inputs {
+            let raw = decode_base64(b64).map_err(BackendApiError::bad_request)?;
+            let (mut pages, _) = decode_incoming_document(&req.content_type, &raw)
+                .map_err(BackendApiError::bad_request)?;
+            source_pages.append(&mut pages);
+        }
+        if source_pages.is_empty() {
+            return Err(BackendApiError::bad_request(
+                "uploaded file contained zero pages",
+            ));
+        }
+
+        let source_count = source_pages.len();
+        let coverage = estimate_pages_coverage(&source_pages, req.mono);
+        let booklet_sheets = if req.booklet {
+            source_count.div_ceil(4)
+        } else {
+            0
+        };
+
+        let ticket = JobTicket {
+            job_name: req.filename.clone(),
+            user_name: "printmaster-webui".to_string(),
+            document_format: req.content_type.clone(),
+            media: paper_size.pwg_name().to_string(),
+            media_type: media_type.pwg_name().to_string(),
+            color_mode: if req.mono {
+                "monochrome".to_string()
+            } else {
+                "color".to_string()
+            },
+            sides: sides.to_string(),
+            print_quality: quality_enum,
+            resolution_dpi: 600,
+            copies: req.copies.clamp(1, 99) as i32,
+        };
+
+        let result = self
+            .dispatch_raster_pages(&ticket, source_pages, req.booklet, req.execute)
+            .map_err(BackendApiError::bad_request)?;
+
+        if !result.dry_run {
+            self.mutate_persistent(|st| {
+                st.nozzle_guardian.record_print(req.mono, now_unix_secs());
+            });
+            let notif = self.persistent_state().notifications;
+            if notif.enabled && notif.on_job_complete {
+                self.notifier.send_dedup(
+                    "print_done",
+                    if req.booklet {
+                        "Booklet Printed"
+                    } else {
+                        "Direct Print Complete"
+                    },
+                    &format!(
+                        "{} ({} side(s))",
+                        req.filename, result.pages_printed
+                    ),
+                    Duration::ZERO,
+                );
+            }
+        }
+        if let Ok(mut hist) = self.history.lock() {
+            hist.record_job(
+                now_unix_secs(),
+                req.filename.clone(),
+                result.pages_printed,
+                req.mono,
+                req.booklet,
+                result.wire_protocol.clone(),
+                result.dry_run,
+                Some(coverage),
+            );
+        }
+
+        Ok(FilePrintResponse {
+            dry_run: result.dry_run,
+            executed: !result.dry_run,
+            filename: req.filename.clone(),
+            source_pages: source_count,
+            printed_sides: result.pages_printed as usize,
+            booklet: req.booklet,
+            booklet_sheets,
+            mono: req.mono,
+            wire_protocol: result.wire_protocol,
+            wire_bytes: result.wire_bytes,
+            coverage,
+        })
+    }
+
+    /// Return ink, DSI counter, and job cost analytics from persistent `history.jsonl`.
+    pub fn history_analytics(&self) -> HistoryAnalytics {
+        self.history
+            .lock()
+            .map(|h| h.analytics())
+            .unwrap_or_default()
+    }
+
+    /// Render live printer, scanner, nozzle-guardian, queue, and history state in Prometheus
+    /// text exposition format (`0.0.4`) for Home Assistant / Prometheus / Grafana scraping.
+    pub fn render_prometheus_metrics(&self, engine: &IppPrinterEngine) -> String {
+        let tel = self.telemetry();
+        let ng = self.nozzle_guardian_status();
+        let pers = self.persistent_state();
+        let hist = self.history_analytics();
+        let jobs = engine.list_jobs();
+        let held_count = jobs
+            .iter()
+            .filter(|j| j.state == IppJobState::PendingHeld)
+            .count();
+
+        let mut out = String::with_capacity(2048);
+        out.push_str("# HELP printmaster_up Always 1 while printmasterd is serving.\n");
+        out.push_str("# TYPE printmaster_up gauge\nprintmaster_up 1\n");
+
+        let _ = writeln!(
+            out,
+            "# HELP printmaster_printer_reachable Whether the Canon MB5150 responded to BJNP telemetry.\n# TYPE printmaster_printer_reachable gauge\nprintmaster_printer_reachable {}",
+            u8::from(tel.printer_reachable)
+        );
+        let _ = writeln!(
+            out,
+            "# HELP printmaster_scanner_reachable Whether the eSCL scanner responded.\n# TYPE printmaster_scanner_reachable gauge\nprintmaster_scanner_reachable {}",
+            u8::from(tel.scanner_reachable)
+        );
+        let adf_loaded = tel
+            .scanner_status
+            .as_ref()
+            .is_some_and(|s| s.is_adf_loaded());
+        let _ = writeln!(
+            out,
+            "# HELP printmaster_scanner_adf_loaded Whether sheets are currently loaded in the ADF.\n# TYPE printmaster_scanner_adf_loaded gauge\nprintmaster_scanner_adf_loaded {}",
+            u8::from(adf_loaded)
+        );
+        let _ = writeln!(
+            out,
+            "# HELP printmaster_hold_mode Whether incoming IPP jobs pause for visual preview.\n# TYPE printmaster_hold_mode gauge\nprintmaster_hold_mode {}",
+            u8::from(pers.hold_mode)
+        );
+        let _ = writeln!(
+            out,
+            "# HELP printmaster_jobs_held Number of IPP jobs currently awaiting preview release.\n# TYPE printmaster_jobs_held gauge\nprintmaster_jobs_held {held_count}"
+        );
+        let _ = writeln!(
+            out,
+            "# HELP printmaster_jobs_total Total print jobs tracked in daemon history.\n# TYPE printmaster_jobs_total counter\nprintmaster_jobs_total {}",
+            hist.total_live_jobs
+        );
+        let _ = writeln!(
+            out,
+            "# HELP printmaster_pages_logged_total Total live pages logged by PrintMaster.\n# TYPE printmaster_pages_logged_total counter\nprintmaster_pages_logged_total {}",
+            hist.total_pages_logged
+        );
+        let _ = writeln!(
+            out,
+            "# HELP printmaster_estimated_cost_usd_total Cumulative estimated ink cost in USD.\n# TYPE printmaster_estimated_cost_usd_total counter\nprintmaster_estimated_cost_usd_total {:.4}",
+            hist.total_estimated_cost_usd
+        );
+
+        if let Some(ref st) = tel.printer_status {
+            out.push_str("# HELP printmaster_ink_level_percent Live Canon cartridge ink level percentage.\n");
+            out.push_str("# TYPE printmaster_ink_level_percent gauge\n");
+            for m in &st.markers {
+                if let Some(lvl) = m.level {
+                    let model = escape_prom_label(m.model.as_deref().unwrap_or("PGI-2500"));
+                    let color = escape_prom_label(&m.color);
+                    let _ = writeln!(
+                        out,
+                        "printmaster_ink_level_percent{{color=\"{color}\",model=\"{model}\"}} {lvl}"
+                    );
+                }
+            }
+            if let Some(ref b) = st.bscce {
+                if !b.dsi.is_empty() {
+                    out.push_str("# HELP printmaster_dsi_counter Raw Canon BSCCe DSI hardware counter value.\n");
+                    out.push_str("# TYPE printmaster_dsi_counter counter\n");
+                    for d in &b.dsi {
+                        let _ = writeln!(
+                            out,
+                            "printmaster_dsi_counter{{id=\"0x{:02X}\"}} {}",
+                            d.id, d.count
+                        );
+                    }
+                }
+            }
+        }
+
+        out.push_str("# HELP printmaster_nozzle_idle_days Days since each pigment channel last fired.\n");
+        out.push_str("# TYPE printmaster_nozzle_idle_days gauge\n");
+        for ch in &ng.channels {
+            let days = ch.idle_days.unwrap_or(0.0);
+            let _ = writeln!(
+                out,
+                "printmaster_nozzle_idle_days{{channel=\"{}\"}} {:.1}",
+                ch.channel, days
+            );
+        }
+        out.push_str("# HELP printmaster_nozzle_dormant 1 when channel idle days >= threshold.\n");
+        out.push_str("# TYPE printmaster_nozzle_dormant gauge\n");
+        for ch in &ng.channels {
+            let _ = writeln!(
+                out,
+                "printmaster_nozzle_dormant{{channel=\"{}\"}} {}",
+                ch.channel,
+                u8::from(ch.dormant)
+            );
+        }
+
+        out
+    }
+
+    /// Dispatch pre-decoded raster pages through PWG Raster with optional saddle-stitch folded
+    /// booklet imposition, copies expansion, and live streaming.
+    fn dispatch_raster_pages(
+        &self,
+        ticket: &JobTicket,
+        source_pages: Vec<RasterImage>,
+        booklet: bool,
+        allow_live: bool,
+    ) -> Result<JobDispatchResult, String> {
+        let copies = ticket.copies.clamp(1, 99) as usize;
+        let paper_size = PaperSize::from_name(&ticket.media).map_err(|e| e.to_string())?;
+        let media_type = MediaType::from_name(&ticket.media_type).map_err(|e| e.to_string())?;
+        let mono = matches!(
+            ticket.color_mode.to_ascii_lowercase().as_str(),
+            "monochrome" | "auto-monochrome" | "process-monochrome" | "bi-level"
+        );
+        let duplex = if booklet {
+            DuplexMode::LongEdge
+        } else {
+            match ticket.sides.as_str() {
+                "two-sided-long-edge" => DuplexMode::LongEdge,
+                "two-sided-short-edge" => DuplexMode::ShortEdge,
+                _ => DuplexMode::Off,
+            }
+        };
+        let (canvas_w, canvas_h) =
+            validate_media_combination(paper_size, media_type, duplex.is_enabled())
+                .map_err(|e| e.to_string())?;
+
+        let final_base_pages = if booklet {
+            impose_booklet(&source_pages, canvas_w, canvas_h).map_err(|e| e.to_string())?
+        } else {
+            source_pages
+        };
+
+        let target_cs = if mono {
+            PwgColorSpace::Sgray
+        } else {
+            PwgColorSpace::Srgb
+        };
+        let quality_pwg = match ticket.print_quality {
+            3 => PwgPrintQuality::Draft,
+            5 => PwgPrintQuality::High,
+            _ => PwgPrintQuality::Normal,
+        };
+        let quality_ivec = match ticket.print_quality {
+            5 => PrintQuality::Best,
+            _ => PrintQuality::Normal,
+        };
+        let header = PwgPageHeader::for_mb5150(
+            paper_size,
+            media_type,
+            target_cs,
+            quality_pwg,
+            duplex.is_enabled(),
+            matches!(duplex, DuplexMode::ShortEdge),
+        )
+        .map_err(|e| e.to_string())?;
+
+        let rotation = match duplex {
+            DuplexMode::LongEdge => DuplexRotationPolicy::CanonIvecOddPages180,
+            DuplexMode::Off | DuplexMode::ShortEdge => DuplexRotationPolicy::None,
+        };
+
+        let live_send = allow_live && self.config.live_mode;
+        let total_pages = final_base_pages.len() * copies;
+        let producer = |tx: mpsc::SyncSender<Result<Vec<u8>, String>>| {
+            let mut pnum = 0u32;
+            for _ in 0..copies {
+                for src in &final_base_pages {
+                    pnum += 1;
+                    let need_rotate = rotation.should_rotate_page(pnum);
+                    let res = encode_raster_image_for_pwg(
+                        src.clone(),
+                        &header,
+                        canvas_w,
+                        canvas_h,
+                        mono,
+                        need_rotate,
+                    );
+                    let is_err = res.is_err();
+                    if tx.send(res).is_err() || is_err {
+                        return;
+                    }
+                }
+            }
+        };
+
+        let total_bytes = if live_send {
+            let ip = self.config.printer_ip.ok_or_else(|| {
+                "live printing enabled but no printer IP is configured".to_string()
+            })?;
+            let meta = daemon_ivec_meta(&ticket.job_name);
+            let ivec_cfg = PrintJobConfig {
+                paper_size: paper_size.pwg_name().to_string(),
+                paper_type: media_type.pwg_name().to_string(),
+                borderless: false,
+                color_mode: if mono {
+                    PrintColorMode::Monochrome
+                } else {
+                    PrintColorMode::Color
+                },
+                duplex,
+                quality: Some(quality_ivec),
+            };
+            let (mut session, is_sleeping) = self.open_print_session(ip, &meta)?;
+            stream_ivec_pages(
+                &mut *session,
+                is_sleeping,
+                &meta,
+                &ivec_cfg,
+                SendDataFormat::PwgRaster,
+                total_pages,
+                producer,
+            )?
+        } else {
+            drain_encoded_pages_dry_run(producer)?
+        };
+
+        Ok(JobDispatchResult {
+            pages_printed: total_pages as u32,
+            wire_protocol: if booklet {
+                "pwg-booklet".to_string()
+            } else {
+                WireProtocol::Pwg.as_str().to_string()
+            },
+            wire_bytes: total_bytes,
+            dry_run: !live_send,
         })
     }
 
@@ -1998,7 +2683,64 @@ impl CanonBackend {
 
 impl PrintDispatcher for CanonBackend {
     fn on_job_created(&self, _job_id: i32) {
-        self.trigger_early_wake_if_sleeping();
+        if !self.persistent_state().hold_mode {
+            self.trigger_early_wake_if_sleeping();
+        }
+    }
+
+    fn should_hold_job(&self, ticket: &JobTicket) -> bool {
+        self.persistent_state().hold_mode && !ticket.user_name.starts_with("pm-test:")
+    }
+
+    fn on_job_held(&self, req: JobDispatchRequest) -> Result<(), String> {
+        let (pages, _) = decode_incoming_document(&req.ticket.document_format, &req.document_data)?;
+        let mono = matches!(
+            req.ticket.color_mode.to_ascii_lowercase().as_str(),
+            "monochrome" | "auto-monochrome" | "process-monochrome" | "bi-level"
+        );
+        let coverage = estimate_pages_coverage(&pages, mono);
+        let mut thumbnails_png = Vec::with_capacity(pages.len());
+        for p in &pages {
+            thumbnails_png.push(render_png_thumbnail(p, MAX_THUMBNAIL_WIDTH_PX)?);
+        }
+        let page_count = pages.len();
+        let stored = StoredHeldJob {
+            job_id: req.job_id,
+            ticket: req.ticket.clone(),
+            document_data: req.document_data,
+            created_at_unix: now_unix_secs(),
+            thumbnails_png,
+            coverage,
+        };
+        if let Ok(mut guard) = self.held_jobs.write() {
+            guard.insert(req.job_id, stored);
+            while guard.len() > MAX_HELD_JOBS {
+                if let Some(&oldest_key) = guard.keys().next() {
+                    guard.remove(&oldest_key);
+                } else {
+                    break;
+                }
+            }
+        }
+        let notif = self.persistent_state().notifications;
+        if notif.enabled {
+            self.notifier.send_dedup(
+                &format!("held_{}", req.job_id),
+                "Print Job Held for Preview",
+                &format!(
+                    "{} ({} page(s), est. ${:.3}) — open PrintMaster to release.",
+                    req.ticket.job_name, page_count, coverage.estimated_cost_usd
+                ),
+                Duration::ZERO,
+            );
+        }
+        Ok(())
+    }
+
+    fn on_job_canceled(&self, job_id: i32) {
+        if let Ok(mut guard) = self.held_jobs.write() {
+            guard.remove(&job_id);
+        }
     }
 
     fn dispatch(&self, req: JobDispatchRequest) -> Result<JobDispatchResult, String> {
@@ -2019,12 +2761,12 @@ impl PrintDispatcher for CanonBackend {
         } else {
             (self.config.protocol, self.config.halftone, true)
         };
+        let mono = matches!(
+            req.ticket.color_mode.to_ascii_lowercase().as_str(),
+            "monochrome" | "auto-monochrome" | "process-monochrome" | "bi-level"
+        );
         let result = self.dispatch_with_protocol(&req, proto, halftone, allow_live)?;
         if !result.dry_run {
-            let mono = matches!(
-                req.ticket.color_mode.to_ascii_lowercase().as_str(),
-                "monochrome" | "auto-monochrome" | "process-monochrome" | "bi-level"
-            );
             self.mutate_persistent(|st| {
                 st.nozzle_guardian.record_print(mono, now_unix_secs());
             });
@@ -2040,6 +2782,18 @@ impl PrintDispatcher for CanonBackend {
                     Duration::ZERO,
                 );
             }
+        }
+        if let Ok(mut hist) = self.history.lock() {
+            hist.record_job(
+                now_unix_secs(),
+                req.ticket.job_name.clone(),
+                result.pages_printed,
+                mono,
+                false,
+                result.wire_protocol.clone(),
+                result.dry_run,
+                None,
+            );
         }
         Ok(result)
     }
@@ -2559,6 +3313,120 @@ fn daemon_ivec_meta(title: &str) -> IvecJobMetadata {
     }
 }
 
+/// Compute aggregated CMYK ink coverage and estimated cost across a slice of raster pages.
+fn estimate_pages_coverage(pages: &[RasterImage], force_mono: bool) -> InkCoverageEstimate {
+    let per_page: Vec<InkCoverageEstimate> = pages
+        .iter()
+        .map(|p| estimate_page_ink_coverage(p, force_mono))
+        .collect();
+    aggregate_job_coverage(&per_page)
+}
+
+/// Render a compact PNG thumbnail (`<= max_w` px wide) for visual Hold-Mode job preview.
+fn render_png_thumbnail(img: &RasterImage, max_w: u32) -> Result<Vec<u8>, String> {
+    let rgb_img = match img.color_space {
+        PwgColorSpace::Srgb => image::RgbImage::from_raw(img.width, img.height, img.pixels.clone())
+            .ok_or_else(|| "invalid sRGB image buffer for thumbnail".to_string())?,
+        PwgColorSpace::Sgray => {
+            let mut rgb = Vec::with_capacity(img.pixels.len() * 3);
+            for &g in &img.pixels {
+                rgb.extend_from_slice(&[g, g, g]);
+            }
+            image::RgbImage::from_raw(img.width, img.height, rgb)
+                .ok_or_else(|| "invalid sGray image buffer for thumbnail".to_string())?
+        }
+    };
+    let (w, h) = rgb_img.dimensions();
+    let dyn_img = if w > max_w {
+        let new_h = ((u64::from(h) * u64::from(max_w)) / u64::from(w.max(1))).max(1) as u32;
+        image::DynamicImage::ImageRgb8(image::imageops::resize(
+            &rgb_img,
+            max_w,
+            new_h,
+            image::imageops::FilterType::Triangle,
+        ))
+    } else {
+        image::DynamicImage::ImageRgb8(rgb_img)
+    };
+    let mut png = Vec::new();
+    dyn_img
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .map_err(|e| format!("failed to encode PNG thumbnail: {e}"))?;
+    Ok(png)
+}
+
+/// Escape Prometheus label string values per exposition format 0.0.4.
+fn escape_prom_label(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Minimal RFC 4648 base64 decoder (ignores ASCII whitespace and optional `data:...;base64,` prefix).
+pub(crate) fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+    let trimmed = input.trim();
+    let payload = if let Some(idx) = trimmed.find(";base64,") {
+        &trimmed[idx + 8..]
+    } else {
+        trimmed
+    };
+    let mut out = Vec::with_capacity((payload.len() * 3) / 4);
+    let mut buf = [0u8; 4];
+    let mut count = 0usize;
+    let mut pad = 0usize;
+
+    for b in payload.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            pad += 1;
+            buf[count] = 0;
+            count += 1;
+        } else {
+            if pad > 0 {
+                return Err("invalid base64: non-padding character after '='".to_string());
+            }
+            let val = match b {
+                b'A'..=b'Z' => b - b'A',
+                b'a'..=b'z' => b - b'a' + 26,
+                b'0'..=b'9' => b - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                _ => return Err(format!("invalid base64 byte 0x{b:02x}")),
+            };
+            buf[count] = val;
+            count += 1;
+        }
+        if count == 4 {
+            let n = (u32::from(buf[0]) << 18)
+                | (u32::from(buf[1]) << 12)
+                | (u32::from(buf[2]) << 6)
+                | u32::from(buf[3]);
+            out.push(((n >> 16) & 0xFF) as u8);
+            if pad < 2 {
+                out.push(((n >> 8) & 0xFF) as u8);
+            }
+            if pad < 1 {
+                out.push((n & 0xFF) as u8);
+            }
+            count = 0;
+            pad = 0;
+        }
+    }
+    if count != 0 {
+        return Err("invalid base64: truncated trailing quartet".to_string());
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2754,5 +3622,90 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out, pwg_in);
+    }
+
+    #[test]
+    fn should_decode_rfc4648_base64_and_reject_corrupt_input() {
+        assert_eq!(decode_base64("SGVsbG8=").unwrap(), b"Hello");
+        assert_eq!(
+            decode_base64("data:image/png;base64, U0dWc2JHOD0=").unwrap(),
+            b"SGVsbG8="
+        );
+        assert!(decode_base64("not!valid!base64").is_err());
+        assert!(decode_base64("abc").is_err());
+    }
+
+    #[test]
+    fn should_handle_direct_file_booklet_print_and_enforce_dry_run_guard() {
+        let dir = std::env::temp_dir().join(format!("pm_file_test_{}", std::process::id()));
+        let backend = CanonBackend::with_data_dir(
+            BackendConfig {
+                printer_ip: None,
+                bjnp_port: 8611,
+                http_port: 80,
+                timeout: Duration::from_secs(2),
+                protocol: WireProtocol::Pwg,
+                halftone: HalftoneAlgorithm::FloydSteinberg,
+                live_mode: false,
+            },
+            dir.clone(),
+        );
+        let img = image::RgbImage::from_pixel(12, 18, image::Rgb([10, 40, 200]));
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+
+        // Simple RFC 4648 encoder for test input
+        const ALPHA: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut b64 = String::new();
+        for chunk in png.chunks(3) {
+            let n = ((chunk[0] as u32) << 16)
+                | ((*chunk.get(1).unwrap_or(&0) as u32) << 8)
+                | (*chunk.get(2).unwrap_or(&0) as u32);
+            b64.push(ALPHA[((n >> 18) & 63) as usize] as char);
+            b64.push(ALPHA[((n >> 12) & 63) as usize] as char);
+            b64.push(if chunk.len() > 1 {
+                ALPHA[((n >> 6) & 63) as usize] as char
+            } else {
+                '='
+            });
+            b64.push(if chunk.len() > 2 {
+                ALPHA[(n & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+
+        // 5-page uploaded booklet -> 2 sheets = 4 printed duplex sides!
+        let req = FilePrintRequest {
+            filename: "zine.png".to_string(),
+            content_type: "image/png".to_string(),
+            files_base64: vec![b64.clone(), b64.clone(), b64.clone(), b64.clone(), b64.clone()],
+            data_base64: None,
+            paper_size: "a4".to_string(),
+            media_type: "plain".to_string(),
+            quality: "standard".to_string(),
+            mono: false,
+            duplex: "off".to_string(),
+            booklet: true,
+            copies: 1,
+            execute: false,
+        };
+        let resp = backend.handle_file_print(&req).unwrap();
+        assert!(resp.dry_run);
+        assert_eq!(resp.source_pages, 5);
+        assert_eq!(resp.booklet_sheets, 2);
+        assert_eq!(resp.printed_sides, 4);
+        assert_eq!(resp.wire_protocol, "pwg-booklet");
+        assert!(resp.coverage.estimated_cost_usd > 0.0);
+
+        // Live execute rejected with 403 in dry-run daemon mode.
+        let mut live_req = req;
+        live_req.execute = true;
+        let err = backend.handle_file_print(&live_req).unwrap_err();
+        assert_eq!(err.status, 403);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

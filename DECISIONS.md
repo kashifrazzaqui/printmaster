@@ -172,3 +172,20 @@
 **Revisit if:** Full Unicode (CJK/Cyrillic/Arabic) searchable PDF text layers or Linux/Windows offline OCR backends are needed.
 
 ---
+
+## 2026-12-27 — Phase 4: Hold/Preview Queue, Booklet Imposition, History JSONL/Metrics, and Cassette Registration Scope
+**Decided by:** Agent  
+**Chosen:**
+1. Implement saddle-stitch folded booklet imposition (`libs/pwg-raster/src/booklet.rs`), subsampled CMYK ink coverage & cost estimation (`libs/pwg-raster/src/coverage.rs`), Hold/Preview-Before-Print queue (`libs/ipp-server` + `apps/printmasterd`), and append-only `history.jsonl` + Prometheus `GET /metrics` (`apps/printmasterd/src/history.rs`) with zero new external crates.
+2. Expose live Cassette 1 (`inputbin_p1`) size/type readback, verified tray/sensor controls (`SETPPFEEDER`, `PSDETECTION`, `PREVENTWFEED`, `PREVENTPAPERJAM`), and a direct link to the printer's Remote UI (`http://<printer_ip>/`), rather than implementing an unverified cassette-write RPC.
+
+**Alternatives:** (1) Add `base64` / `prometheus-client` / `sqlite` crates; (2) guess or stub an unverified IVEC `SetBinInfo` write RPC for Cassette 1.  
+**Why:** Static inspection of Canon's macOS binaries (`CanonIJPrinterUtility`, `CIJPrinterUtility`, `Command2CanonIJ`, `Raster2CanonIJS`), Linux driver (`libcnbpcnclapicom2.so.5.0.0`), IPP `operations-supported`, and live CHMP probes on FW `4.011` confirmed that:
+- Canon's desktop `PaperAllocation` (`_IJUtilsSetPaperAllocationSettingsWithDeviceURI`) only writes to local macOS `CFPreferences`.
+- `CLSS_MakeCommand_SetConfigurationDevice` only supports `<vcn:selfPLIagreement>` (verified live: `SetConfiguration(device)` returns `OK` for `selfPLIagreement` and `204 No Content` / no-op for `currentpapersize` or `bininfo`).
+- IPP on port `631` does not advertise `Set-Printer-Attributes`, and Canon's Remote UI has `g_password_enable=1`.
+Refusing to stub an unverified write control upholds our strict hardware-verification and no-fake-controls invariant. Append-only JSONL (`history.jsonl`) is human-inspectable, crash-safe for single-daemon writes, and avoids SQLite dependency bloat.  
+**Trade-offs:** Changing the cassette's registered paper size/type still happens on the MB5150's front LCD or authenticated Remote UI; PrintMaster reads back the live cassette state automatically and exposes all verified tray/sensor BJL controls.  
+**Revisit if:** A real wire capture of Canon's mobile app (`Canon PRINT`) reveals the exact IVEC/HTTP write sequence behind `<vcn:bininfo_settable/>`.
+
+---

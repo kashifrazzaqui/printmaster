@@ -162,25 +162,66 @@ impl IppPrinterEngine {
     /// Cancel a job by ID (used both by IPP `Cancel-Job` and the companion Web UI API).
     pub fn cancel_job_by_id(&self, job_id: i32) -> Result<IppJobRecord, (u16, String)> {
         let now = self.uptime_seconds();
-        let mut store = self
-            .store
-            .lock()
-            .map_err(|_| (status::SERVER_INTERNAL_ERROR, "job store lock poisoned".to_string()))?;
-        let Some(job) = store.jobs.get_mut(&job_id) else {
-            return Err((status::CLIENT_NOT_FOUND, format!("job {job_id} not found")));
+        let cloned = {
+            let mut store = self.store.lock().map_err(|_| {
+                (
+                    status::SERVER_INTERNAL_ERROR,
+                    "job store lock poisoned".to_string(),
+                )
+            })?;
+            let Some(job) = store.jobs.get_mut(&job_id) else {
+                return Err((status::CLIENT_NOT_FOUND, format!("job {job_id} not found")));
+            };
+            if job.state.is_terminal() {
+                return Err((
+                    status::CLIENT_NOT_POSSIBLE,
+                    format!("job {job_id} is already in terminal state {:?}", job.state),
+                ));
+            }
+            job.state = IppJobState::Canceled;
+            job.state_reason = IppJobState::Canceled.default_reason().to_string();
+            job.completed_at_uptime = Some(now);
+            let cloned = job.clone();
+            store.pending_docs.remove(&job_id);
+            cloned
         };
-        if job.state.is_terminal() {
-            return Err((
-                status::CLIENT_NOT_POSSIBLE,
-                format!("job {job_id} is already in terminal state {:?}", job.state),
-            ));
-        }
-        job.state = IppJobState::Canceled;
-        job.state_reason = IppJobState::Canceled.default_reason().to_string();
-        job.completed_at_uptime = Some(now);
-        let cloned = job.clone();
-        store.pending_docs.remove(&job_id);
+        self.dispatcher.on_job_canceled(job_id);
         Ok(cloned)
+    }
+
+    /// Transition a [`IppJobState::PendingHeld`] job to [`IppJobState::Processing`], run `dispatch_fn`
+    /// without holding the job store lock, and record its final outcome (`Completed` or `Aborted`).
+    pub fn release_held_job<F>(
+        &self,
+        job_id: i32,
+        dispatch_fn: F,
+    ) -> Result<IppJobRecord, (u16, String)>
+    where
+        F: FnOnce(JobTicket) -> Result<JobDispatchResult, String>,
+    {
+        let ticket = {
+            let mut store = self.store.lock().map_err(|_| {
+                (
+                    status::SERVER_INTERNAL_ERROR,
+                    "job store lock poisoned".to_string(),
+                )
+            })?;
+            let Some(job) = store.jobs.get_mut(&job_id) else {
+                return Err((status::CLIENT_NOT_FOUND, format!("job {job_id} not found")));
+            };
+            if job.state != IppJobState::PendingHeld {
+                return Err((
+                    status::CLIENT_NOT_POSSIBLE,
+                    format!("job {job_id} is not held (current state {:?})", job.state),
+                ));
+            }
+            job.state = IppJobState::Processing;
+            job.state_reason = IppJobState::Processing.default_reason().to_string();
+            job.ticket.clone()
+        };
+
+        let result = dispatch_fn(ticket);
+        Ok(self.finalize_dispatched_job(job_id, result))
     }
 
     /// Seconds since engine start (RFC 8011 `printer-up-time`, always >= 1).
@@ -934,19 +975,33 @@ impl IppPrinterEngine {
             }
 
             let data = store.pending_docs.remove(&job_id).unwrap_or_default();
+            let should_hold = self.dispatcher.should_hold_job(&ticket_clone);
             if let Some(job_mut) = store.jobs.get_mut(&job_id) {
                 job_mut.document_bytes = data.len();
-                job_mut.state = IppJobState::Processing;
-                job_mut.state_reason = IppJobState::Processing.default_reason().to_string();
+                if should_hold {
+                    job_mut.state = IppJobState::PendingHeld;
+                    job_mut.state_reason = "job-hold-until-specified".to_string();
+                } else {
+                    job_mut.state = IppJobState::Processing;
+                    job_mut.state_reason = IppJobState::Processing.default_reason().to_string();
+                }
             }
-            JobDispatchRequest {
-                job_id,
-                ticket: ticket_clone,
-                document_data: data,
-            }
+            (
+                should_hold,
+                JobDispatchRequest {
+                    job_id,
+                    ticket: ticket_clone,
+                    document_data: data,
+                },
+            )
         };
 
-        let record = self.run_dispatch(dispatch_req);
+        let (should_hold, dispatch_req) = dispatch_req;
+        let record = if should_hold {
+            self.park_held_job(dispatch_req)
+        } else {
+            self.run_dispatch(dispatch_req)
+        };
         let mut resp = IppResponse::new(maj, min, status::OK, req.request_id, None);
         resp.groups.push(job_summary_group(&record));
         resp
@@ -977,7 +1032,13 @@ impl IppPrinterEngine {
             }
         };
 
-        let created = match self.insert_job(ticket.clone(), IppJobState::Processing) {
+        let should_hold = self.dispatcher.should_hold_job(&ticket);
+        let initial_state = if should_hold {
+            IppJobState::PendingHeld
+        } else {
+            IppJobState::Processing
+        };
+        let created = match self.insert_job(ticket.clone(), initial_state) {
             Ok(r) => r,
             Err(e) => {
                 return IppResponse::new(
@@ -992,14 +1053,22 @@ impl IppPrinterEngine {
         if let Ok(mut store) = self.store.lock() {
             if let Some(j) = store.jobs.get_mut(&created.id) {
                 j.document_bytes = req.document_data.len();
+                if should_hold {
+                    j.state_reason = "job-hold-until-specified".to_string();
+                }
             }
         }
 
-        let record = self.run_dispatch(JobDispatchRequest {
+        let dispatch_req = JobDispatchRequest {
             job_id: created.id,
             ticket,
             document_data: req.document_data.clone(),
-        });
+        };
+        let record = if should_hold {
+            self.park_held_job(dispatch_req)
+        } else {
+            self.run_dispatch(dispatch_req)
+        };
 
         let code = if ignored.is_empty() {
             status::OK
@@ -1141,16 +1210,30 @@ impl IppPrinterEngine {
                 job.completed_at_uptime = Some(now);
                 return IppResponse::new(maj, min, status::OK, req.request_id, None);
             }
+            let should_hold = self.dispatcher.should_hold_job(&job.ticket);
             job.document_bytes = data.len();
-            job.state = IppJobState::Processing;
-            job.state_reason = IppJobState::Processing.default_reason().to_string();
-            JobDispatchRequest {
-                job_id,
-                ticket: job.ticket.clone(),
-                document_data: data,
+            if should_hold {
+                job.state = IppJobState::PendingHeld;
+                job.state_reason = "job-hold-until-specified".to_string();
+            } else {
+                job.state = IppJobState::Processing;
+                job.state_reason = IppJobState::Processing.default_reason().to_string();
             }
+            (
+                should_hold,
+                JobDispatchRequest {
+                    job_id,
+                    ticket: job.ticket.clone(),
+                    document_data: data,
+                },
+            )
         };
-        let _ = self.run_dispatch(dispatch_req);
+        let (should_hold, dispatch_req) = dispatch_req;
+        if should_hold {
+            let _ = self.park_held_job(dispatch_req);
+        } else {
+            let _ = self.run_dispatch(dispatch_req);
+        }
         IppResponse::new(maj, min, status::OK, req.request_id, None)
     }
 
@@ -1205,11 +1288,39 @@ impl IppPrinterEngine {
         Ok(rec)
     }
 
+    fn park_held_job(&self, req: JobDispatchRequest) -> IppJobRecord {
+        let job_id = req.job_id;
+        let hold_res = self.dispatcher.on_job_held(req);
+        let now = self.uptime_seconds();
+        let mut store = self.store.lock().expect("job store lock poisoned");
+        let job = store
+            .jobs
+            .get_mut(&job_id)
+            .expect("held job must exist in store");
+        if job.state == IppJobState::Canceled {
+            return job.clone();
+        }
+        if let Err(err) = hold_res {
+            job.state = IppJobState::Aborted;
+            job.state_reason = IppJobState::Aborted.default_reason().to_string();
+            job.completed_at_uptime = Some(now);
+            job.error_message = Some(err);
+        }
+        job.clone()
+    }
+
     fn run_dispatch(&self, req: JobDispatchRequest) -> IppJobRecord {
         let job_id = req.job_id;
         let result = self.dispatcher.dispatch(req);
-        let now = self.uptime_seconds();
+        self.finalize_dispatched_job(job_id, result)
+    }
 
+    fn finalize_dispatched_job(
+        &self,
+        job_id: i32,
+        result: Result<JobDispatchResult, String>,
+    ) -> IppJobRecord {
+        let now = self.uptime_seconds();
         let mut store = self.store.lock().expect("job store lock poisoned");
         let job = store
             .jobs
@@ -1957,5 +2068,85 @@ mod tests {
             document_data: vec![],
         });
         assert_eq!(strict_resp.status_code, status::CLIENT_ATTRIBUTES_NOT_SUPPORTED);
+    }
+
+    #[test]
+    fn should_pause_release_and_cancel_jobs_when_hold_mode_is_active() {
+        struct HoldDispatcher {
+            held: Mutex<Vec<i32>>,
+            canceled: Mutex<Vec<i32>>,
+        }
+        impl PrintDispatcher for HoldDispatcher {
+            fn should_hold_job(&self, _ticket: &JobTicket) -> bool {
+                true
+            }
+            fn on_job_held(&self, req: JobDispatchRequest) -> Result<(), String> {
+                self.held.lock().unwrap().push(req.job_id);
+                Ok(())
+            }
+            fn on_job_canceled(&self, job_id: i32) {
+                self.canceled.lock().unwrap().push(job_id);
+            }
+            fn dispatch(&self, _req: JobDispatchRequest) -> Result<JobDispatchResult, String> {
+                panic!("dispatch must not run automatically while held");
+            }
+        }
+
+        let disp = Arc::new(HoldDispatcher {
+            held: Mutex::new(vec![]),
+            canceled: Mutex::new(vec![]),
+        });
+        let engine = IppPrinterEngine::new(
+            PrinterConfig::default_mb5150("127.0.0.1", 6310),
+            disp.clone(),
+        );
+
+        let print_req = IppRequest {
+            version_major: 2,
+            version_minor: 0,
+            operation_id: op::PRINT_JOB,
+            request_id: 40,
+            groups: vec![base_op_group()],
+            document_data: b"RaS2HELD".to_vec(),
+        };
+        let resp1 = engine.handle_request(&print_req);
+        assert_eq!(resp1.status_code, status::OK);
+        let j1 = resp1.groups_by_tag(tag::JOB_ATTRIBUTES)[0]
+            .get_i32("job-id")
+            .unwrap();
+        assert_eq!(
+            resp1.groups_by_tag(tag::JOB_ATTRIBUTES)[0].get_i32("job-state"),
+            Some(IppJobState::PendingHeld as i32)
+        );
+        assert_eq!(*disp.held.lock().unwrap(), vec![j1]);
+
+        // Release j1 cleanly -> transitions PendingHeld -> Completed!
+        let completed = engine
+            .release_held_job(j1, |_ticket| {
+                Ok(JobDispatchResult {
+                    pages_printed: 2,
+                    wire_protocol: "pwg".to_string(),
+                    wire_bytes: 1234,
+                    dry_run: true,
+                })
+            })
+            .unwrap();
+        assert_eq!(completed.state, IppJobState::Completed);
+        assert_eq!(completed.pages_printed, 2);
+
+        // Releasing an already completed job must fail with CLIENT_NOT_POSSIBLE!
+        assert_eq!(
+            engine.release_held_job(j1, |_| unreachable!()).unwrap_err().0,
+            status::CLIENT_NOT_POSSIBLE
+        );
+
+        // Second held job canceled -> invokes on_job_canceled hook!
+        let resp2 = engine.handle_request(&print_req);
+        let j2 = resp2.groups_by_tag(tag::JOB_ATTRIBUTES)[0]
+            .get_i32("job-id")
+            .unwrap();
+        let canceled = engine.cancel_job_by_id(j2).unwrap();
+        assert_eq!(canceled.state, IppJobState::Canceled);
+        assert_eq!(*disp.canceled.lock().unwrap(), vec![j2]);
     }
 }

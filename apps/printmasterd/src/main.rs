@@ -2,6 +2,7 @@
 //! and companion Web UI for the Canon MAXIFY MB5150.
 
 mod backend;
+mod history;
 mod mdns;
 mod notify;
 mod server;

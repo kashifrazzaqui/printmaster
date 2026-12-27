@@ -225,5 +225,20 @@ pub trait PrintDispatcher: Send + Sync {
     /// (for example, to asynchronously wake a sleeping printer so warm-up overlaps upload).
     fn on_job_created(&self, _job_id: i32) {}
 
+    /// Return `true` to pause an incoming job in [`IppJobState::PendingHeld`] for visual preview
+    /// and manual release instead of dispatching immediately.
+    fn should_hold_job(&self, _ticket: &JobTicket) -> bool {
+        false
+    }
+
+    /// Called when [`Self::should_hold_job`] returned `true` and the document bytes finished
+    /// uploading. Implementations store the payload and precompute previews/ink estimates.
+    fn on_job_held(&self, _req: JobDispatchRequest) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Optional hook called after a job is canceled so backends can release any held buffers.
+    fn on_job_canceled(&self, _job_id: i32) {}
+
     fn dispatch(&self, req: JobDispatchRequest) -> Result<JobDispatchResult, String>;
 }
