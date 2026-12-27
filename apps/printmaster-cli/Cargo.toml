@@ -15,6 +15,7 @@ anyhow.workspace = true
 clap.workspace = true
 image.workspace = true
 printmaster-bjraster3.workspace = true
+printmaster-escl.workspace = true
 printmaster-ivec.workspace = true
 printmaster-pwg-raster.workspace = true
 printmaster-transport.workspace = true

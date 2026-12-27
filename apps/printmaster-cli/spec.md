@@ -30,6 +30,10 @@ Subcommands:
      - `pwg` (default): decodes `.png`, `.jpg`/`.jpeg`, `.bmp`, or `.pwg` inputs (or renders the built-in 600 dpi calibration test page) into verified MB5150 PWG Raster v2 pages wrapped in Canon IVEC (`StartJob`, `SetJobConfiguration`, `SetConfiguration`, per-page `SetPageConfiguration`, `SendData(PWGRaster)`, `EndJob`).
      - `bjraster3`: clean-room host-side RGB→CMYK/K separation, GCR/UCR ink limiting, Floyd-Steinberg or 8×8 Bayer halftoning, and native Canon `BJRaster3` 16-line PackBits banding (`ESC [ K ... ESC ( d/t/c/p/l/u/w/s/q/$/I/J/L/e/F ... 0x0C ... ESC @`) wrapped in IVEC `StartJob` + `VendorCmd(ModeShift, ijmode=1)` ... `EndJob`, supporting all 15 MB5150 media types.
    - **Safety default:** defaults to dry-run (encoding pages and printing exact dimensions, band/compression stats, and IVEC XML envelopes without sending packets) unless `--execute` is explicitly supplied. `--output` writes a `.pwg` file (in `pwg` mode) or raw `BJRaster3` stream (in `bjraster3` mode); `--output-wire` writes the full IVEC + raster binary wire stream.
+7. `printmaster scan <status|capabilities|run> [...]`
+   - `scan status [--raw] [--json]`: queries `/eSCL/ScannerStatus` (`Idle`/`Processing`, ADF paper loaded sensor, active jobs).
+   - `scan capabilities [--raw] [--json]`: queries `/eSCL/ScannerCapabilities` (Platen 1200 dpi + 35-sheet single-pass duplex ADF 600 dpi bounds, resolutions, formats, compression/sharpen ranges).
+   - `scan run [--source platen|adf|adf-duplex] [--dpi <N>] [--color color|gray] [--format jpeg|pdf] [--region max|a4|letter|legal|a5|4x6|5x7|mm:WxH|in:WxH] [--intent ...] [--compression 0..2] [--sharpen 0..1] [--output <PATH>] [--execute]`: previews the exact `<scan:ScanSettings>` XML by default, or executes a live eSCL scan and saves every page when `--execute --output <PATH>` is passed.
 
 ## Dependencies
-- `anyhow`, `clap`, `image`, `serde`, `serde_json`, `printmaster-transport`, `printmaster-ivec`, `printmaster-pwg-raster`, `printmaster-bjraster3`.
+- `anyhow`, `clap`, `image`, `serde`, `serde_json`, `printmaster-transport`, `printmaster-ivec`, `printmaster-pwg-raster`, `printmaster-bjraster3`, `printmaster-escl`.

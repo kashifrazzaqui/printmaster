@@ -1,10 +1,12 @@
 //! `printmaster` CLI — discover, inspect, configure, maintain, and print to Canon MAXIFY MB5150 printers.
 
 mod print_cmd;
+mod scan_cmd;
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use print_cmd::{PrintArgs, run_print};
+use scan_cmd::{ScanArgs, run_scan};
 use printmaster_ivec::{
     DeviceCapability, DeviceSetting, FeederSource, InkGroup, IvecJobMetadata,
     MaintenanceCapability, MaintenanceCommand, PaperGapMode, PrintCapability, PrinterStatus,
@@ -89,6 +91,9 @@ enum Commands {
 
     /// Render/encode and print images, PWG files, or a 600 dpi test page via IVEC + PWG Raster or native BJRaster3 (dry-run by default).
     Print(PrintArgs),
+
+    /// Inspect scanner status/capabilities or run flatbed / single-pass duplex ADF scans over eSCL v2.5.
+    Scan(ScanArgs),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -304,6 +309,15 @@ fn main() -> Result<()> {
             args,
             resolve_target_ip,
             default_ivec_meta,
+        ),
+        Commands::Scan(args) => run_scan(
+            host.as_deref(),
+            port,
+            http_port,
+            timeout,
+            json,
+            args,
+            resolve_target_ip,
         ),
     }
 }
@@ -1207,6 +1221,31 @@ mod tests {
                 assert_eq!(args.halftone, print_cmd::CliHalftone::Bayer);
                 assert_eq!(args.quality, print_cmd::CliPrintQuality::Best);
             }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn should_default_scan_run_to_safe_dry_run() {
+        let cli = Cli::try_parse_from([
+            "printmaster",
+            "scan",
+            "run",
+            "--source",
+            "adf-duplex",
+            "--dpi",
+            "600",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Scan(args) => match args.action {
+                scan_cmd::ScanAction::Run(run) => {
+                    assert!(!run.execute);
+                    assert_eq!(run.source, "adf-duplex");
+                    assert_eq!(run.dpi, 600);
+                }
+                other => panic!("unexpected scan action: {other:?}"),
+            },
             other => panic!("unexpected command: {other:?}"),
         }
     }

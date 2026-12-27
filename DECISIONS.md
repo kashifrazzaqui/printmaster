@@ -88,3 +88,21 @@
 **Revisit if:** `printmaster print` later adds direct PDF rendering (e.g., via `pdfium-render` or `hayro`) or needs CMYK TIFF/WebP support.
 
 ---
+
+## 2026-12-27 — Phase 4 eSCL HTTP Client Dependency (`ureq 3.6`)
+**Decided by:** Agent  
+**Chosen:** Use `ureq 3.6` (`MIT OR Apache-2.0`, `default-features = false` — pure-Rust sync HTTP/1.1 without TLS/async overhead) inside `libs/escl` alongside the workspace's existing `roxmltree 0.21` for XML parsing.  
+**Alternatives:** (1) `reqwest 0.13` (`MIT OR Apache-2.0`, `blocking` feature); (2) Extending our custom `std::net` HTTP/1.1 code from `libs/transport/src/chmp.rs`.  
+**Why:**
+- Live probing of `10.0.0.208` verified that Canon MB5150 firmware `4.011` serves eSCL v2.5 directly over plain HTTP port `80` (`ScannerCapabilities` 9,197 B, `ScannerStatus` 495 B) while rejecting modern TLS handshakes on port `443`.
+- `ureq 3.6` with `default-features = false` matches our synchronous transport architecture (`DECISIONS.md` Phase 1), forbids `unsafe`, avoids pulling `tokio` + `hyper` + `aws-lc-rs`, supports streaming `Read` responses (essential for multi-megabyte 1200 dpi scans), handles RFC 9112 chunked/content-length framing, headers (`Location`, `Content-Type`), and non-2xx inspection (`404`/`409`/`503`) cleanly, and has an optional `rustls` feature if future printer models require HTTPS.
+- `reqwest` pulls in an entire async runtime (`tokio`/`hyper`/`tower`) even in blocking mode.
+- Hand-rolling a second HTTP/1.1 client for eSCL would duplicate redirect/status/chunked/streaming logic when `ureq` solves it cleanly with minimal dependencies.
+
+**Trade-offs:**
+- Adds `ureq` (and its lightweight `http` / `ureq-proto` crates) to `Cargo.lock`.
+- HTTPS support is off by default (`default-features = false`) because the MB5150 rejects modern TLS on port `443`; enabling TLS later requires turning on `ureq/rustls` (or `native-tls` for legacy servers).
+
+**Revisit if:** Another Canon model requires HTTPS eSCL with legacy TLS ciphers, or Phase 5 consolidates all HTTP clients behind one shared transport.
+
+---

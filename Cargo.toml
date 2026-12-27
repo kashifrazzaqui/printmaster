@@ -5,6 +5,7 @@ members = [
     "libs/ivec",
     "libs/pwg-raster",
     "libs/bjraster3",
+    "libs/escl",
     "apps/printmaster-cli",
 ]
 
@@ -24,8 +25,10 @@ roxmltree = "0.21"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
+ureq = { version = "3.6", default-features = false }
 
 printmaster-transport = { path = "libs/transport" }
 printmaster-ivec = { path = "libs/ivec" }
 printmaster-pwg-raster = { path = "libs/pwg-raster" }
 printmaster-bjraster3 = { path = "libs/bjraster3" }
+printmaster-escl = { path = "libs/escl" }
