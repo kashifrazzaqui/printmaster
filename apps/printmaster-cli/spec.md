@@ -25,9 +25,11 @@ Subcommands:
 5. `printmaster maint <operation> [--group all|black|color] [--dry-run | --execute]`
    - Supports `nozzle-check`, `clean`, `deep-clean`, `system-clean`, `agitate`, `auto-align`, `align-check`, `roller-clean`, `platen-clean`, `sheet-clean`, `power-off`.
    - **Safety default:** defaults to dry-run preview (printing exact IVEC + BJL frames that would be sent) unless `--execute` is explicitly supplied.
-6. `printmaster print [--test-page [--pages <N>] | <files>...] [--paper-size a4] [--media-type plain] [--mono] [--colorspace srgb|sgray] [--quality auto|normal|best] [--duplex off|long-edge|short-edge] [--copies <N>] [--output <file.pwg>] [--output-wire <file.bin>] [--execute]`
-   - Renders the built-in 600 dpi calibration test page or decodes `.png`, `.jpg`/`.jpeg`, `.bmp`, or `.pwg` inputs into verified MB5150 PWG Raster v2 pages wrapped in Canon IVEC (`StartJob`, `SetJobConfiguration`, `SetConfiguration`, per-page `SetPageConfiguration`, `SendData(PWGRaster)`, `EndJob`).
-   - **Safety default:** defaults to dry-run (encoding pages and printing exact dimensions, compression ratio, and IVEC XML envelopes without sending packets) unless `--execute` is explicitly supplied. `--output` writes a standard `.pwg` file; `--output-wire` writes the full IVEC + PWG binary wire stream.
+6. `printmaster print [--protocol pwg|bjraster3] [--halftone floyd-steinberg|bayer] [--test-page [--pages <N>] | <files>...] [--paper-size a4] [--media-type plain] [--mono] [--colorspace srgb|sgray] [--quality auto|normal|standard|best|fine] [--duplex off|long-edge|short-edge] [--copies <N>] [--output <file>] [--output-wire <file.bin>] [--execute]`
+   - Supports two verified Canon MAXIFY MB5150 wire protocols:
+     - `pwg` (default): decodes `.png`, `.jpg`/`.jpeg`, `.bmp`, or `.pwg` inputs (or renders the built-in 600 dpi calibration test page) into verified MB5150 PWG Raster v2 pages wrapped in Canon IVEC (`StartJob`, `SetJobConfiguration`, `SetConfiguration`, per-page `SetPageConfiguration`, `SendData(PWGRaster)`, `EndJob`).
+     - `bjraster3`: clean-room host-side RGB→CMYK/K separation, GCR/UCR ink limiting, Floyd-Steinberg or 8×8 Bayer halftoning, and native Canon `BJRaster3` 16-line PackBits banding (`ESC [ K ... ESC ( d/t/c/p/l/u/w/s/q/$/I/J/L/e/F ... 0x0C ... ESC @`) wrapped in IVEC `StartJob` + `VendorCmd(ModeShift, ijmode=1)` ... `EndJob`, supporting all 15 MB5150 media types.
+   - **Safety default:** defaults to dry-run (encoding pages and printing exact dimensions, band/compression stats, and IVEC XML envelopes without sending packets) unless `--execute` is explicitly supplied. `--output` writes a `.pwg` file (in `pwg` mode) or raw `BJRaster3` stream (in `bjraster3` mode); `--output-wire` writes the full IVEC + raster binary wire stream.
 
 ## Dependencies
-- `anyhow`, `clap`, `image`, `serde`, `serde_json`, `printmaster-transport`, `printmaster-ivec`, `printmaster-pwg-raster`.
+- `anyhow`, `clap`, `image`, `serde`, `serde_json`, `printmaster-transport`, `printmaster-ivec`, `printmaster-pwg-raster`, `printmaster-bjraster3`.

@@ -4,6 +4,7 @@ members = [
     "libs/transport",
     "libs/ivec",
     "libs/pwg-raster",
+    "libs/bjraster3",
     "apps/printmaster-cli",
 ]
 
@@ -27,3 +28,4 @@ thiserror = "2"
 printmaster-transport = { path = "libs/transport" }
 printmaster-ivec = { path = "libs/ivec" }
 printmaster-pwg-raster = { path = "libs/pwg-raster" }
+printmaster-bjraster3 = { path = "libs/bjraster3" }

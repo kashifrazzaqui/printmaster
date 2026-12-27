@@ -87,7 +87,7 @@ enum Commands {
     /// Preview (dry-run by default) or execute printer maintenance commands.
     Maint(MaintArgs),
 
-    /// Render/encode and print images, PWG files, or a 600 dpi test page via IVEC + PWG Raster (dry-run by default).
+    /// Render/encode and print images, PWG files, or a 600 dpi test page via IVEC + PWG Raster or native BJRaster3 (dry-run by default).
     Print(PrintArgs),
 }
 
@@ -1182,5 +1182,32 @@ mod tests {
     fn should_escape_control_bytes_in_dry_run_preview() {
         let preview = escape_ascii_preview(b"\x1b@\x1b[K\x02\x00\x00\x1fBJLSTART\n");
         assert_eq!(preview, "\\x1b@\\x1b[K\\x02\\x00\\x00\\x1fBJLSTART\\n");
+    }
+
+    #[test]
+    fn should_default_print_bjraster3_to_safe_dry_run() {
+        let cli = Cli::try_parse_from([
+            "printmaster",
+            "print",
+            "--protocol",
+            "bjraster3",
+            "--halftone",
+            "bayer",
+            "--quality",
+            "fine",
+            "--media-type",
+            "glossy-ii",
+            "--test-page",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Print(args) => {
+                assert!(!args.execute);
+                assert_eq!(args.protocol, print_cmd::CliPrintProtocol::Bjraster3);
+                assert_eq!(args.halftone, print_cmd::CliHalftone::Bayer);
+                assert_eq!(args.quality, print_cmd::CliPrintQuality::Best);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 }

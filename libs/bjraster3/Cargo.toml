@@ -1,0 +1,12 @@
+[package]
+name = "printmaster-bjraster3"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Clean-room Canon MAXIFY MB5150 BJRaster3 color separator, halftoner, PackBits band encoder, and wire decoder"
+
+[dependencies]
+printmaster-pwg-raster.workspace = true
+serde.workspace = true
+thiserror.workspace = true

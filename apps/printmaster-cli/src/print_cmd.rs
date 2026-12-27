@@ -1,19 +1,24 @@
-//! `printmaster print` subcommand — IVEC + PWG Raster v2 print pipeline for Canon MAXIFY MB5150.
+//! `printmaster print` subcommand — IVEC + PWG Raster v2 and native Canon `BJRaster3`
+//! print pipelines for the Canon MAXIFY MB5150.
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, ValueEnum};
+use printmaster_bjraster3::{
+    BjChannelSpec, BjDuplexMode, BjJobOptions, BjMediaType, BjPageMode, BjQuality, EncodedBjJob,
+    HalftoneAlgorithm, encode_job as encode_bj_job,
+};
 use printmaster_ivec::{
     DuplexMode, IvecJobMetadata, MismatchMode, PrintColorMode, PrintJobConfig, PrintQuality,
-    SendDataFormat, build_end_job, build_power_on, build_send_data, build_set_configuration,
-    build_set_job_configuration, build_set_page_configuration, build_start_job,
-    parse_operation_response,
+    SendDataFormat, build_end_job, build_mode_shift_enter, build_power_on, build_send_data,
+    build_set_configuration, build_set_job_configuration, build_set_page_configuration,
+    build_start_job, parse_operation_response,
 };
 use printmaster_pwg_raster::{
     DuplexRotationPolicy, MediaType, PaperSize, PwgColorSpace, PwgPageHeader, PwgPrintQuality,
     RasterImage, decode_document, encode_document, encode_single_page, fit_to_canvas,
     render_test_page, rotate_180, to_neutral_srgb, to_sgray, to_srgb, validate_media_combination,
 };
-use printmaster_transport::{BjnpClient, JobMetadata, PrinterSession};
+use printmaster_transport::{BjnpClient, BjnpSession, JobMetadata, PrinterSession};
 use serde::Serialize;
 use std::fs;
 use std::net::Ipv4Addr;
@@ -25,6 +30,14 @@ pub struct PrintArgs {
     /// Input image (.png, .jpg, .bmp) or PWG Raster (.pwg) file(s). Each file adds one or more pages.
     #[arg(value_name = "FILE")]
     pub files: Vec<PathBuf>,
+
+    /// Wire print protocol (`pwg` for IVEC + PWG Raster v2; `bjraster3` for native Canon 600 dpi CMYK/K).
+    #[arg(long, value_enum, default_value_t = CliPrintProtocol::Pwg)]
+    pub protocol: CliPrintProtocol,
+
+    /// Halftoning algorithm for `--protocol bjraster3` (`floyd-steinberg` or `bayer`).
+    #[arg(long, value_enum, default_value_t = CliHalftone::FloydSteinberg)]
+    pub halftone: CliHalftone,
 
     /// Generate the built-in 600 dpi MB5150 calibration test page instead of reading files.
     #[arg(long)]
@@ -42,15 +55,15 @@ pub struct PrintArgs {
     #[arg(long, default_value = "plain")]
     pub media_type: String,
 
-    /// Print in monochrome (sets IVEC printcolormode=monochrome and neutralizes RGB channels).
+    /// Print in monochrome (1-bit pigment K in `bjraster3` Plain/Label Standard; monochrome in IVEC+PWG).
     #[arg(long)]
     pub mono: bool,
 
-    /// Wire PWG Raster pixel color space (`srgb` matches Canon `tocnpwg`; `sgray` emits 8-bit grayscale).
+    /// Wire PWG Raster pixel color space (`srgb` matches Canon `tocnpwg`; `sgray` emits 8-bit grayscale; ignored in `bjraster3`).
     #[arg(long, value_enum, default_value_t = CliColorSpace::Srgb)]
     pub colorspace: CliColorSpace,
 
-    /// Print quality (`auto`, `normal`, `best`).
+    /// Print quality (`auto`, `normal`/`standard`, `best`/`fine`).
     #[arg(long, value_enum, default_value_t = CliPrintQuality::Auto)]
     pub quality: CliPrintQuality,
 
@@ -62,17 +75,38 @@ pub struct PrintArgs {
     #[arg(long, default_value_t = 1)]
     pub copies: u32,
 
-    /// Write the encoded PWG Raster v2 document (`RaS2`) to a local file for inspection.
+    /// Write the encoded `.pwg` document (`pwg`) or raw `BJRaster3` stream (`bjraster3`) to a local file.
     #[arg(long, value_name = "PATH")]
     pub output: Option<PathBuf>,
 
-    /// Write the complete IVEC XML + PWG Raster binary wire stream to a local file.
+    /// Write the complete IVEC XML + raster binary wire stream to a local file.
     #[arg(long, value_name = "PATH")]
     pub output_wire: Option<PathBuf>,
 
     /// Actually transmit the print job to the printer (default is safe dry-run preview).
     #[arg(long)]
     pub execute: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliPrintProtocol {
+    Pwg,
+    Bjraster3,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliHalftone {
+    FloydSteinberg,
+    Bayer,
+}
+
+impl From<CliHalftone> for HalftoneAlgorithm {
+    fn from(v: CliHalftone) -> Self {
+        match v {
+            CliHalftone::FloydSteinberg => Self::FloydSteinberg,
+            CliHalftone::Bayer => Self::OrderedBayer8x8,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -93,7 +127,9 @@ impl From<CliColorSpace> for PwgColorSpace {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum CliPrintQuality {
     Auto,
+    #[value(alias = "standard")]
     Normal,
+    #[value(alias = "fine")]
     Best,
 }
 
@@ -111,6 +147,13 @@ impl CliPrintQuality {
             Self::Auto => PwgPrintQuality::Default,
             Self::Normal => PwgPrintQuality::Normal,
             Self::Best => PwgPrintQuality::High,
+        }
+    }
+
+    fn to_bj(self) -> BjQuality {
+        match self {
+            Self::Auto | Self::Normal => BjQuality::Standard,
+            Self::Best => BjQuality::Fine,
         }
     }
 }
@@ -132,6 +175,16 @@ impl From<CliDuplex> for DuplexMode {
     }
 }
 
+impl From<CliDuplex> for BjDuplexMode {
+    fn from(v: CliDuplex) -> Self {
+        match v {
+            CliDuplex::Off => Self::Off,
+            CliDuplex::LongEdge => Self::LongEdge,
+            CliDuplex::ShortEdge => Self::ShortEdge,
+        }
+    }
+}
+
 /// Prepared, fully-encoded single page ready for IVEC `SendData(PWGRaster)`.
 pub struct PreparedPage {
     pub page_number: u32,
@@ -141,13 +194,21 @@ pub struct PreparedPage {
     pub pwg_bytes: Vec<u8>,
 }
 
-/// Prepared print job containing validated IVEC config and all encoded PWG pages.
+/// Prepared PWG print job containing validated IVEC config and all encoded PWG pages.
 pub struct PreparedPrintJob {
     pub title: String,
     pub paper_size: PaperSize,
     pub media_type: MediaType,
     pub ivec_config: PrintJobConfig,
     pub pages: Vec<PreparedPage>,
+}
+
+/// Prepared native Canon `BJRaster3` print job ready for IVEC `StartJob` + `ModeShift(1)` streaming.
+pub struct PreparedBjJob {
+    pub title: String,
+    pub options: BjJobOptions,
+    pub encoded: EncodedBjJob,
+    pub rotated_pages: Vec<bool>,
 }
 
 #[derive(Debug, Serialize)]
@@ -164,6 +225,7 @@ struct PrintPageSummary {
 
 #[derive(Debug, Serialize)]
 struct PrintSummaryReport {
+    protocol: &'static str,
     dry_run: bool,
     executed: bool,
     host: Option<String>,
@@ -182,7 +244,66 @@ struct PrintSummaryReport {
     ivec_frames: Vec<String>,
 }
 
+#[derive(Debug, Serialize)]
+struct BjPageSummary {
+    page: u32,
+    width: u32,
+    height: u32,
+    channel_spec: BjChannelSpec,
+    rotated_180: bool,
+    total_bands: usize,
+    skipped_blank_bands: usize,
+    k_only_bands: usize,
+    full_cmyk_bands: usize,
+    wire_bytes: usize,
+}
+
+#[derive(Debug, Serialize)]
+struct BjPrintSummaryReport {
+    protocol: &'static str,
+    dry_run: bool,
+    executed: bool,
+    host: Option<String>,
+    job_id: String,
+    title: String,
+    paper_size: String,
+    media: BjMediaType,
+    quality: BjQuality,
+    mono: bool,
+    duplex: BjDuplexMode,
+    halftone: HalftoneAlgorithm,
+    channel_spec: BjChannelSpec,
+    esc_c_hex: String,
+    esc_l_hex: String,
+    esc_w_hex: String,
+    total_pages: usize,
+    total_bj_bytes: usize,
+    output_path: Option<String>,
+    output_wire_path: Option<String>,
+    pages: Vec<BjPageSummary>,
+    ivec_frames: Vec<String>,
+}
+
 pub fn run_print(
+    host: Option<&str>,
+    port: u16,
+    timeout: Duration,
+    json_out: bool,
+    args: PrintArgs,
+    resolve_ip: impl FnOnce(Option<&str>, u16, Duration) -> Result<Ipv4Addr>,
+    default_meta: impl FnOnce(&str) -> IvecJobMetadata,
+) -> Result<()> {
+    match args.protocol {
+        CliPrintProtocol::Pwg => {
+            run_pwg_print(host, port, timeout, json_out, args, resolve_ip, default_meta)
+        }
+        CliPrintProtocol::Bjraster3 => {
+            run_bj_print(host, port, timeout, json_out, args, resolve_ip, default_meta)
+        }
+    }
+}
+
+fn run_pwg_print(
     host: Option<&str>,
     port: u16,
     timeout: Duration,
@@ -237,6 +358,7 @@ pub fn run_print(
         .collect();
 
     let report = PrintSummaryReport {
+        protocol: "pwg",
         dry_run: !executed,
         executed,
         host: target_host,
@@ -264,14 +386,14 @@ pub fn run_print(
         println!("DRY RUN (no packets sent — pass --execute to print)");
     } else {
         println!(
-            "Printed {} page(s) to {} (jobID={})",
+            "Printed {} page(s) via IVEC+PWG to {} (jobID={})",
             report.total_pages,
             report.host.as_deref().unwrap_or("-"),
             report.job_id
         );
     }
     println!(
-        "Job:     {}  paper={}  media={}  color={:?}  duplex={:?}  quality={:?}",
+        "Job:     {}  protocol=pwg  paper={}  media={}  color={:?}  duplex={:?}  quality={:?}",
         report.title,
         report.paper_size,
         report.media_type,
@@ -300,7 +422,10 @@ pub fn run_print(
         println!("Wrote IVEC+PWG wire stream: {p}");
     }
     if report.dry_run {
-        println!("\nIVEC XML envelope sequence ({} frames):", report.ivec_frames.len());
+        println!(
+            "\nIVEC XML envelope sequence ({} frames):",
+            report.ivec_frames.len()
+        );
         for (i, frame) in report.ivec_frames.iter().enumerate() {
             println!("  [{}] {}", i + 1, frame);
         }
@@ -308,9 +433,168 @@ pub fn run_print(
     Ok(())
 }
 
-/// Validate arguments, load/render source pages, fit to MB5150 canvas, apply duplex rotation,
-/// and PackBits-encode each page into a standalone 1-page PWG Raster v2 stream.
-pub fn prepare_print_job(args: &PrintArgs) -> Result<PreparedPrintJob> {
+fn run_bj_print(
+    host: Option<&str>,
+    port: u16,
+    timeout: Duration,
+    json_out: bool,
+    args: PrintArgs,
+    resolve_ip: impl FnOnce(Option<&str>, u16, Duration) -> Result<Ipv4Addr>,
+    default_meta: impl FnOnce(&str) -> IvecJobMetadata,
+) -> Result<()> {
+    let job = prepare_bj_print_job(&args)?;
+    let meta = default_meta(&job.title);
+
+    if let Some(ref raw_path) = args.output {
+        fs::write(raw_path, &job.encoded.bytes).with_context(|| {
+            format!("failed to write BJRaster3 stream {}", raw_path.display())
+        })?;
+    }
+
+    if let Some(ref wire_path) = args.output_wire {
+        let wire = assemble_bj_wire_stream("00000001", &meta, &job);
+        fs::write(wire_path, &wire)
+            .with_context(|| format!("failed to write wire stream {}", wire_path.display()))?;
+    }
+
+    let (executed, target_host, final_job_id) = if args.execute {
+        let ip = resolve_ip(host, port, timeout)?;
+        let assigned_id = execute_bjraster3_print_job(ip, port, timeout, &meta, &job)?;
+        (true, Some(ip.to_string()), assigned_id)
+    } else {
+        (false, None, "00000001".to_string())
+    };
+
+    let ivec_frames = build_bj_ivec_preview_frames(&final_job_id, &meta, job.encoded.bytes.len());
+    let mode = job.encoded.mode;
+    let esc_c_hex = format!(
+        "{:02x} {:02x} {:02x}",
+        mode.esc_c_payload[0], mode.esc_c_payload[1], mode.esc_c_payload[2]
+    );
+    let esc_l_hex = format!(
+        "{:02x} {:02x} {:02x}",
+        mode.esc_l_payload[0], mode.esc_l_payload[1], mode.esc_l_payload[2]
+    );
+    let esc_w_hex = format!("{:02x}", mode.esc_w_byte);
+
+    let page_summaries: Vec<BjPageSummary> = job
+        .encoded
+        .page_stats
+        .iter()
+        .zip(job.rotated_pages.iter().copied())
+        .map(|(st, rotated_180)| BjPageSummary {
+            page: st.page_number,
+            width: st.width,
+            height: st.height,
+            channel_spec: st.channel_spec,
+            rotated_180,
+            total_bands: st.total_bands,
+            skipped_blank_bands: st.skipped_blank_bands,
+            k_only_bands: st.k_only_bands,
+            full_cmyk_bands: st.full_cmyk_bands,
+            wire_bytes: st.wire_bytes,
+        })
+        .collect();
+
+    let report = BjPrintSummaryReport {
+        protocol: "bjraster3",
+        dry_run: !executed,
+        executed,
+        host: target_host,
+        job_id: final_job_id,
+        title: job.title,
+        paper_size: job.options.paper_size.pwg_name().to_string(),
+        media: job.options.media,
+        quality: job.options.quality,
+        mono: job.options.mono,
+        duplex: job.options.duplex,
+        halftone: job.options.halftone,
+        channel_spec: mode.channel_spec,
+        esc_c_hex,
+        esc_l_hex,
+        esc_w_hex,
+        total_pages: page_summaries.len(),
+        total_bj_bytes: job.encoded.bytes.len(),
+        output_path: args.output.as_ref().map(|p| p.display().to_string()),
+        output_wire_path: args.output_wire.as_ref().map(|p| p.display().to_string()),
+        pages: page_summaries,
+        ivec_frames,
+    };
+
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+
+    if report.dry_run {
+        println!("DRY RUN (no packets sent — pass --execute to print)");
+    } else {
+        println!(
+            "Printed {} page(s) via IVEC+BJRaster3 to {} (jobID={})",
+            report.total_pages,
+            report.host.as_deref().unwrap_or("-"),
+            report.job_id
+        );
+    }
+    println!(
+        "Job:     {}  protocol=bjraster3  paper={}  media={:?}  quality={:?}  mono={}  duplex={:?}",
+        report.title,
+        report.paper_size,
+        report.media,
+        report.quality,
+        report.mono,
+        report.duplex
+    );
+    println!(
+        "Engine:  600x600 dpi  channels={:?}  halftone={:?}  ESC(c)=[{}]  ESC(l)=[{}]  ESC(w)=[{}]",
+        report.channel_spec,
+        report.halftone,
+        report.esc_c_hex,
+        report.esc_l_hex,
+        report.esc_w_hex
+    );
+    for p in &report.pages {
+        println!(
+            "  Page {}: {}x{} ({:?}){}  bands={} (skip={}, k_only={}, cmyk={})  wire={} bytes",
+            p.page,
+            p.width,
+            p.height,
+            p.channel_spec,
+            if p.rotated_180 { " [rot180]" } else { "" },
+            p.total_bands,
+            p.skipped_blank_bands,
+            p.k_only_bands,
+            p.full_cmyk_bands,
+            p.wire_bytes
+        );
+    }
+    println!("Total BJRaster3 payload: {} bytes", report.total_bj_bytes);
+    if let Some(ref p) = report.output_path {
+        println!("Wrote raw BJRaster3 stream: {p}");
+    }
+    if let Some(ref p) = report.output_wire_path {
+        println!("Wrote IVEC+BJRaster3 wire stream: {p}");
+    }
+    if report.dry_run {
+        println!(
+            "\nIVEC + BJRaster3 wire envelope ({} frames):",
+            report.ivec_frames.len()
+        );
+        for (i, frame) in report.ivec_frames.iter().enumerate() {
+            println!("  [{}] {}", i + 1, frame);
+        }
+    }
+    Ok(())
+}
+
+/// Shared input validation, image/PWG loading or test-page rendering, and collated copy expansion.
+fn load_source_pages(
+    args: &PrintArgs,
+    canvas_w: u32,
+    canvas_h: u32,
+    test_page_cs: PwgColorSpace,
+    neutralize_test_srgb: bool,
+) -> Result<(String, Vec<RasterImage>)> {
     if args.test_page && !args.files.is_empty() {
         bail!("cannot combine --test-page with input FILE arguments");
     }
@@ -324,18 +608,11 @@ pub fn prepare_print_job(args: &PrintArgs) -> Result<PreparedPrintJob> {
         bail!("--pages must be between 1 and 20");
     }
 
-    let paper_size = PaperSize::from_name(&args.paper_size)?;
-    let media_type = MediaType::from_name(&args.media_type)?;
-    let duplex_mode: DuplexMode = args.duplex.into();
-    let (canvas_w, canvas_h) =
-        validate_media_combination(paper_size, media_type, duplex_mode.is_enabled())?;
-    let wire_cs: PwgColorSpace = args.colorspace.into();
-
     let mut base_pages: Vec<RasterImage> = Vec::new();
     let title = if args.test_page {
         for p in 1..=args.pages {
-            let mut img = render_test_page(canvas_w, canvas_h, wire_cs, p, args.pages);
-            if args.mono && wire_cs == PwgColorSpace::Srgb {
+            let mut img = render_test_page(canvas_w, canvas_h, test_page_cs, p, args.pages);
+            if neutralize_test_srgb && test_page_cs == PwgColorSpace::Srgb {
                 img = to_neutral_srgb(&img);
             }
             base_pages.push(img);
@@ -365,6 +642,21 @@ pub fn prepare_print_job(args: &PrintArgs) -> Result<PreparedPrintJob> {
             expanded.extend(base_pages.iter().cloned());
         }
     }
+
+    Ok((title, expanded))
+}
+
+/// Validate arguments, load/render source pages, fit to MB5150 canvas, apply duplex rotation,
+/// and PackBits-encode each page into a standalone 1-page PWG Raster v2 stream.
+pub fn prepare_print_job(args: &PrintArgs) -> Result<PreparedPrintJob> {
+    let paper_size = PaperSize::from_name(&args.paper_size)?;
+    let media_type = MediaType::from_name(&args.media_type)?;
+    let duplex_mode: DuplexMode = args.duplex.into();
+    let (canvas_w, canvas_h) =
+        validate_media_combination(paper_size, media_type, duplex_mode.is_enabled())?;
+    let wire_cs: PwgColorSpace = args.colorspace.into();
+
+    let (title, expanded) = load_source_pages(args, canvas_w, canvas_h, wire_cs, args.mono)?;
 
     let rotation_policy = match duplex_mode {
         DuplexMode::LongEdge => DuplexRotationPolicy::CanonIvecOddPages180,
@@ -429,6 +721,42 @@ pub fn prepare_print_job(args: &PrintArgs) -> Result<PreparedPrintJob> {
     })
 }
 
+/// Validate arguments, load/render source pages, and halftone/band-encode a complete
+/// Canon MAXIFY MB5150 `BJRaster3` print job.
+pub fn prepare_bj_print_job(args: &PrintArgs) -> Result<PreparedBjJob> {
+    let paper_size = PaperSize::from_name(&args.paper_size)?;
+    let media = BjMediaType::from_name(&args.media_type)?;
+    let quality = args.quality.to_bj();
+    let duplex: BjDuplexMode = args.duplex.into();
+    let halftone: HalftoneAlgorithm = args.halftone.into();
+
+    let mode = BjPageMode::resolve(paper_size, media, quality, args.mono, duplex.is_enabled())?;
+    let (title, expanded) = load_source_pages(
+        args,
+        mode.geometry.area_width_px,
+        mode.geometry.area_height_px,
+        PwgColorSpace::Srgb,
+        false,
+    )?;
+
+    let options = BjJobOptions::new(paper_size, media, quality, args.mono, duplex, halftone);
+    let rotation_policy = match duplex {
+        BjDuplexMode::LongEdge => DuplexRotationPolicy::CanonIvecOddPages180,
+        BjDuplexMode::Off | BjDuplexMode::ShortEdge => DuplexRotationPolicy::None,
+    };
+    let rotated_pages: Vec<bool> = (1..=expanded.len() as u32)
+        .map(|p| rotation_policy.should_rotate_page(p))
+        .collect();
+
+    let encoded = encode_bj_job(&expanded, &options)?;
+    Ok(PreparedBjJob {
+        title,
+        options,
+        encoded,
+        rotated_pages,
+    })
+}
+
 fn load_input_pages(path: &Path) -> Result<Vec<RasterImage>> {
     let ext = path
         .extension()
@@ -472,7 +800,7 @@ fn load_input_pages(path: &Path) -> Result<Vec<RasterImage>> {
     Ok(vec![RasterImage::new(w, h, PwgColorSpace::Srgb, rgb)?])
 }
 
-/// Build the list of IVEC XML envelopes in transmission order (for dry-run preview).
+/// Build the list of IVEC XML envelopes in transmission order for a PWG job (dry-run preview).
 pub fn build_ivec_preview_frames(
     job_id: &str,
     meta: &IvecJobMetadata,
@@ -493,6 +821,20 @@ pub fn build_ivec_preview_frames(
     }
     frames.push(build_end_job(job_id));
     Ok(frames)
+}
+
+/// Build the list of IVEC envelopes for a `BJRaster3` job (dry-run preview).
+pub fn build_bj_ivec_preview_frames(
+    job_id: &str,
+    meta: &IvecJobMetadata,
+    bj_bytes_len: usize,
+) -> Vec<String> {
+    vec![
+        build_start_job(job_id, true, Some(meta)),
+        build_mode_shift_enter(job_id),
+        format!("<BJRaster3 binary stream: {bj_bytes_len} bytes>"),
+        build_end_job(job_id),
+    ]
 }
 
 /// Assemble the exact contiguous wire byte stream (IVEC XML envelopes + raw PWG Raster bytes).
@@ -520,14 +862,32 @@ pub fn assemble_wire_stream(
     Ok(out)
 }
 
-/// Transmit a prepared IVEC + PWG Raster print job over a BJNP TCP session and return the job ID.
-pub fn execute_ivec_print_job(
+/// Assemble the exact contiguous IVEC + `BJRaster3` wire stream (`StartJob` + `ModeShift(1)` +
+/// `BJRaster3` binary + `EndJob`).
+pub fn assemble_bj_wire_stream(
+    job_id: &str,
+    meta: &IvecJobMetadata,
+    job: &PreparedBjJob,
+) -> Vec<u8> {
+    let start = build_start_job(job_id, true, Some(meta));
+    let shift = build_mode_shift_enter(job_id);
+    let end = build_end_job(job_id);
+    let mut out = Vec::with_capacity(start.len() + shift.len() + job.encoded.bytes.len() + end.len());
+    out.extend_from_slice(start.as_bytes());
+    out.extend_from_slice(shift.as_bytes());
+    out.extend_from_slice(&job.encoded.bytes);
+    out.extend_from_slice(end.as_bytes());
+    out
+}
+
+/// Shared BJNP session handshake: check Device ID, open session, wake printer if sleeping,
+/// send IVEC `StartJob`, and read any printer-assigned `jobID` from `StartJobResponse`.
+fn open_ivec_bjnp_session(
     ip: Ipv4Addr,
     port: u16,
     timeout: Duration,
     meta: &IvecJobMetadata,
-    job: &PreparedPrintJob,
-) -> Result<String> {
+) -> Result<(BjnpSession, String)> {
     let client = BjnpClient::with_port(ip, port).with_timeout(timeout);
     let dev_id = client
         .get_device_id()
@@ -564,6 +924,19 @@ pub fn execute_ivec_print_job(
         }
     }
 
+    Ok((session, active_job_id))
+}
+
+/// Transmit a prepared IVEC + PWG Raster print job over a BJNP TCP session and return the job ID.
+pub fn execute_ivec_print_job(
+    ip: Ipv4Addr,
+    port: u16,
+    timeout: Duration,
+    meta: &IvecJobMetadata,
+    job: &PreparedPrintJob,
+) -> Result<String> {
+    let (mut session, active_job_id) = open_ivec_bjnp_session(ip, port, timeout, meta)?;
+
     let job_cfg = build_set_job_configuration(&active_job_id, MismatchMode::None, None)?;
     session.write_data(job_cfg.as_bytes())?;
 
@@ -591,9 +964,31 @@ pub fn execute_ivec_print_job(
     Ok(active_job_id)
 }
 
+/// Transmit a prepared IVEC + `BJRaster3` print job over a BJNP TCP session and return the job ID.
+pub fn execute_bjraster3_print_job(
+    ip: Ipv4Addr,
+    port: u16,
+    timeout: Duration,
+    meta: &IvecJobMetadata,
+    job: &PreparedBjJob,
+) -> Result<String> {
+    let (mut session, active_job_id) = open_ivec_bjnp_session(ip, port, timeout, meta)?;
+
+    let mode_shift = build_mode_shift_enter(&active_job_id);
+    session.write_data(mode_shift.as_bytes())?;
+    session.write_data(&job.encoded.bytes)?;
+
+    let end_xml = build_end_job(&active_job_id);
+    session.write_data(end_xml.as_bytes())?;
+    session.close_session()?;
+
+    Ok(active_job_id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use printmaster_bjraster3::decode_job as decode_bj_job;
     use printmaster_transport::bjnp::{
         BJNP_HEADER_LEN, BjnpCommand, BjnpDeviceType, BjnpHeader, STATUS_OK,
     };
@@ -605,6 +1000,8 @@ mod tests {
     fn sample_args_test_page() -> PrintArgs {
         PrintArgs {
             files: vec![],
+            protocol: CliPrintProtocol::Pwg,
+            halftone: CliHalftone::FloydSteinberg,
             test_page: true,
             pages: 2,
             paper_size: "a4".to_string(),
@@ -617,6 +1014,135 @@ mod tests {
             output: None,
             output_wire: None,
             execute: false,
+        }
+    }
+
+    struct MockBjnpPrinter {
+        port: u16,
+        received: Arc<Mutex<Vec<u8>>>,
+        udp_handle: thread::JoinHandle<()>,
+        tcp_handle: thread::JoinHandle<()>,
+    }
+
+    impl MockBjnpPrinter {
+        fn spawn(assigned_job_id: &'static str) -> Self {
+            let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let port = udp.local_addr().unwrap().port();
+            let tcp = TcpListener::bind(("127.0.0.1", port)).unwrap();
+            udp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            tcp.set_nonblocking(false).unwrap();
+
+            let received = Arc::new(Mutex::new(Vec::<u8>::new()));
+            let received_tcp = Arc::clone(&received);
+
+            let udp_handle = thread::spawn(move || {
+                let mut buf = [0u8; 2048];
+                let dev_id_str = b"MFG:Canon;CMD:BJL,BJRaster3,BSCCe,IVEC;MDL:MB5100 series;CLS:PRINTER;DES:Canon MB5100 series;VER:4.011;STA:10;";
+                loop {
+                    let Ok((n, peer)) = udp.recv_from(&mut buf) else {
+                        break;
+                    };
+                    if n < BJNP_HEADER_LEN {
+                        continue;
+                    }
+                    let hdr = BjnpHeader::decode(&buf[..BJNP_HEADER_LEN]).unwrap();
+                    let (session_id, payload): (u16, Vec<u8>) = match hdr.command {
+                        x if x == BjnpCommand::GetDeviceId as u8 => {
+                            let mut p = Vec::with_capacity(2 + dev_id_str.len());
+                            p.extend_from_slice(&((dev_id_str.len() + 2) as u16).to_be_bytes());
+                            p.extend_from_slice(dev_id_str);
+                            (0, p)
+                        }
+                        x if x == BjnpCommand::GetBjnpeVersion as u8 => {
+                            (0, vec![0x01, 0x00, 0x00, 0x00])
+                        }
+                        x if x == BjnpCommand::GetMaxDataSize as u8 => {
+                            (0, 65536u32.to_be_bytes().to_vec())
+                        }
+                        x if x == BjnpCommand::StartPrintJob as u8 => (0x0042, vec![]),
+                        x if x == BjnpCommand::EndPrintJob as u8 => {
+                            let resp = BjnpHeader {
+                                dev_type: BjnpDeviceType::PrintResponse,
+                                command: hdr.command,
+                                status: STATUS_OK,
+                                seq_no: hdr.seq_no,
+                                session_id: hdr.session_id,
+                                payload_len: 0,
+                            };
+                            let _ = udp.send_to(&resp.encode(), peer);
+                            break;
+                        }
+                        _ => (hdr.session_id, vec![]),
+                    };
+                    let resp = BjnpHeader {
+                        dev_type: BjnpDeviceType::PrintResponse,
+                        command: hdr.command,
+                        status: STATUS_OK,
+                        seq_no: hdr.seq_no,
+                        session_id,
+                        payload_len: payload.len() as u32,
+                    };
+                    let mut pkt = resp.encode().to_vec();
+                    pkt.extend_from_slice(&payload);
+                    let _ = udp.send_to(&pkt, peer);
+                }
+            });
+
+            let tcp_handle = thread::spawn(move || {
+                let (mut stream, _) = tcp.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut hdr_buf = [0u8; BJNP_HEADER_LEN];
+                while stream.read_exact(&mut hdr_buf).is_ok() {
+                    let hdr = BjnpHeader::decode(&hdr_buf).unwrap();
+                    let mut payload = vec![0u8; hdr.payload_len as usize];
+                    if !payload.is_empty() {
+                        stream.read_exact(&mut payload).unwrap();
+                    }
+                    if hdr.command == BjnpCommand::PrintData as u8 {
+                        received_tcp.lock().unwrap().extend_from_slice(&payload);
+                        let ack = (payload.len() as u32).to_be_bytes();
+                        let resp = BjnpHeader {
+                            dev_type: BjnpDeviceType::PrintResponse,
+                            command: hdr.command,
+                            status: STATUS_OK,
+                            seq_no: hdr.seq_no,
+                            session_id: hdr.session_id,
+                            payload_len: 4,
+                        };
+                        stream.write_all(&resp.encode()).unwrap();
+                        stream.write_all(&ack).unwrap();
+                    } else if hdr.command == BjnpCommand::GetPrinterStatus as u8 {
+                        let xml = format!(
+                            "<?xml version=\"1.0\" encoding=\"utf-8\" ?><cmd xmlns:ivec=\"http://www.canon.com/ns/cmd/2008/07/common/\"><ivec:contents><ivec:operation>StartJobResponse</ivec:operation><ivec:param_set servicetype=\"print\"><ivec:response>OK</ivec:response><ivec:jobID>{assigned_job_id}</ivec:jobID></ivec:param_set></ivec:contents></cmd>"
+                        );
+                        let resp = BjnpHeader {
+                            dev_type: BjnpDeviceType::PrintResponse,
+                            command: hdr.command,
+                            status: STATUS_OK,
+                            seq_no: hdr.seq_no,
+                            session_id: hdr.session_id,
+                            payload_len: xml.len() as u32,
+                        };
+                        stream.write_all(&resp.encode()).unwrap();
+                        stream.write_all(xml.as_bytes()).unwrap();
+                    }
+                }
+            });
+
+            Self {
+                port,
+                received,
+                udp_handle,
+                tcp_handle,
+            }
+        }
+
+        fn finish(self) -> Vec<u8> {
+            self.udp_handle.join().unwrap();
+            self.tcp_handle.join().unwrap();
+            Arc::try_unwrap(self.received).unwrap().into_inner().unwrap()
         }
     }
 
@@ -647,117 +1173,54 @@ mod tests {
         let mut args = sample_args_test_page();
         args.media_type = "glossy".to_string();
         assert!(prepare_print_job(&args).is_err());
+
+        args.protocol = CliPrintProtocol::Bjraster3;
+        assert!(prepare_bj_print_job(&args).is_err());
+    }
+
+    #[test]
+    fn should_prepare_bjraster3_jobs_across_mono_cmyk_and_duplex_modes() {
+        // 1-bit K Plain Standard Mono with 2 copies on A6 (fast to run).
+        let mut mono_args = sample_args_test_page();
+        mono_args.protocol = CliPrintProtocol::Bjraster3;
+        mono_args.halftone = CliHalftone::Bayer;
+        mono_args.pages = 1;
+        mono_args.copies = 2;
+        mono_args.paper_size = "a6".to_string();
+        mono_args.mono = true;
+        mono_args.duplex = CliDuplex::Off;
+
+        let mono_job = prepare_bj_print_job(&mono_args).unwrap();
+        assert_eq!(mono_job.encoded.mode.channel_spec, BjChannelSpec::Mono1Bit);
+        assert_eq!(mono_job.encoded.page_stats.len(), 2);
+        assert_eq!(mono_job.rotated_pages, vec![false, false]);
+        let decoded = decode_bj_job(&mono_job.encoded.bytes).unwrap();
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(decoded[0].is_last_page, Some(false));
+        assert_eq!(decoded[1].is_last_page, Some(true));
+        assert_eq!(decoded[0].page_id, 1);
+        assert_eq!(decoded[1].page_id, 2);
+
+        // 4-bit Fine Glossy II on 4x6 photo.
+        let mut glossy_args = sample_args_test_page();
+        glossy_args.protocol = CliPrintProtocol::Bjraster3;
+        glossy_args.halftone = CliHalftone::Bayer;
+        glossy_args.pages = 1;
+        glossy_args.paper_size = "4x6".to_string();
+        glossy_args.media_type = "glossy-ii".to_string();
+        glossy_args.quality = CliPrintQuality::Best;
+        glossy_args.duplex = CliDuplex::Off;
+
+        let glossy_job = prepare_bj_print_job(&glossy_args).unwrap();
+        assert_eq!(glossy_job.encoded.mode.channel_spec, BjChannelSpec::Cmyk4Bit);
+        assert_eq!(glossy_job.encoded.mode.esc_c_payload, [0x30, 0x1d, 0x03]);
+        assert_eq!(glossy_job.encoded.mode.esc_w_byte, 0x03);
     }
 
     #[test]
     fn should_stream_complete_ivec_and_pwg_job_over_loopback_bjnp_session() {
-        // Bind a real loopback UDP+TCP mock BJNP printer on an ephemeral port.
-        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let port = udp.local_addr().unwrap().port();
-        let tcp = TcpListener::bind(("127.0.0.1", port)).unwrap();
-        udp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        tcp.set_nonblocking(false).unwrap();
+        let mock = MockBjnpPrinter::spawn("00000099");
 
-        let received = Arc::new(Mutex::new(Vec::<u8>::new()));
-        let received_tcp = Arc::clone(&received);
-
-        // UDP control thread (DeviceId 0x30, BJNPe 0x50/0x51, StartJob 0x10, EndJob 0x11).
-        let udp_handle = thread::spawn(move || {
-            let mut buf = [0u8; 2048];
-            let dev_id_str = b"MFG:Canon;CMD:BJL,BJRaster3,BSCCe,IVEC;MDL:MB5100 series;CLS:PRINTER;DES:Canon MB5100 series;VER:4.011;STA:10;";
-            loop {
-                let Ok((n, peer)) = udp.recv_from(&mut buf) else {
-                    break;
-                };
-                if n < BJNP_HEADER_LEN {
-                    continue;
-                }
-                let hdr = BjnpHeader::decode(&buf[..BJNP_HEADER_LEN]).unwrap();
-                let (session_id, payload): (u16, Vec<u8>) = match hdr.command {
-                    x if x == BjnpCommand::GetDeviceId as u8 => {
-                        let mut p = Vec::with_capacity(2 + dev_id_str.len());
-                        p.extend_from_slice(&((dev_id_str.len() + 2) as u16).to_be_bytes());
-                        p.extend_from_slice(dev_id_str);
-                        (0, p)
-                    }
-                    x if x == BjnpCommand::GetBjnpeVersion as u8 => {
-                        (0, vec![0x01, 0x00, 0x00, 0x00])
-                    }
-                    x if x == BjnpCommand::GetMaxDataSize as u8 => {
-                        (0, 65536u32.to_be_bytes().to_vec())
-                    }
-                    x if x == BjnpCommand::StartPrintJob as u8 => (0x0042, vec![]),
-                    x if x == BjnpCommand::EndPrintJob as u8 => {
-                        let resp = BjnpHeader {
-                            dev_type: BjnpDeviceType::PrintResponse,
-                            command: hdr.command,
-                            status: STATUS_OK,
-                            seq_no: hdr.seq_no,
-                            session_id: hdr.session_id,
-                            payload_len: 0,
-                        };
-                        let _ = udp.send_to(&resp.encode(), peer);
-                        break;
-                    }
-                    _ => (hdr.session_id, vec![]),
-                };
-                let resp = BjnpHeader {
-                    dev_type: BjnpDeviceType::PrintResponse,
-                    command: hdr.command,
-                    status: STATUS_OK,
-                    seq_no: hdr.seq_no,
-                    session_id,
-                    payload_len: payload.len() as u32,
-                };
-                let mut pkt = resp.encode().to_vec();
-                pkt.extend_from_slice(&payload);
-                let _ = udp.send_to(&pkt, peer);
-            }
-        });
-
-        // TCP data thread (handles 0x21 PrintData and 0x20 GetPrinterStatus with StartJobResponse).
-        let tcp_handle = thread::spawn(move || {
-            let (mut stream, _) = tcp.accept().unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
-            let mut hdr_buf = [0u8; BJNP_HEADER_LEN];
-            while stream.read_exact(&mut hdr_buf).is_ok() {
-                let hdr = BjnpHeader::decode(&hdr_buf).unwrap();
-                let mut payload = vec![0u8; hdr.payload_len as usize];
-                if !payload.is_empty() {
-                    stream.read_exact(&mut payload).unwrap();
-                }
-                if hdr.command == BjnpCommand::PrintData as u8 {
-                    received_tcp.lock().unwrap().extend_from_slice(&payload);
-                    let ack = (payload.len() as u32).to_be_bytes();
-                    let resp = BjnpHeader {
-                        dev_type: BjnpDeviceType::PrintResponse,
-                        command: hdr.command,
-                        status: STATUS_OK,
-                        seq_no: hdr.seq_no,
-                        session_id: hdr.session_id,
-                        payload_len: 4,
-                    };
-                    stream.write_all(&resp.encode()).unwrap();
-                    stream.write_all(&ack).unwrap();
-                } else if hdr.command == BjnpCommand::GetPrinterStatus as u8 {
-                    let xml = b"<?xml version=\"1.0\" encoding=\"utf-8\" ?><cmd xmlns:ivec=\"http://www.canon.com/ns/cmd/2008/07/common/\"><ivec:contents><ivec:operation>StartJobResponse</ivec:operation><ivec:param_set servicetype=\"print\"><ivec:response>OK</ivec:response><ivec:jobID>00000099</ivec:jobID></ivec:param_set></ivec:contents></cmd>";
-                    let resp = BjnpHeader {
-                        dev_type: BjnpDeviceType::PrintResponse,
-                        command: hdr.command,
-                        status: STATUS_OK,
-                        seq_no: hdr.seq_no,
-                        session_id: hdr.session_id,
-                        payload_len: xml.len() as u32,
-                    };
-                    stream.write_all(&resp.encode()).unwrap();
-                    stream.write_all(xml).unwrap();
-                }
-            }
-        });
-
-        // Build a compact 1-page A4 test job and transmit end-to-end over loopback BJNP!
         let mut args = sample_args_test_page();
         args.pages = 1;
         args.duplex = CliDuplex::Off;
@@ -771,7 +1234,7 @@ mod tests {
 
         let assigned_id = execute_ivec_print_job(
             Ipv4Addr::LOCALHOST,
-            port,
+            mock.port,
             Duration::from_secs(3),
             &meta,
             &job,
@@ -779,12 +1242,7 @@ mod tests {
         .unwrap();
         assert_eq!(assigned_id, "00000099");
 
-        udp_handle.join().unwrap();
-        tcp_handle.join().unwrap();
-
-        // Verify the exact reassembled TCP payload contains every IVEC frame with printer-assigned
-        // jobID 00000099 AND a valid, decodable PWG Raster stream!
-        let wire = received.lock().unwrap();
+        let wire = mock.finish();
         let expected_send_hdr = build_send_data(
             "00000099",
             SendDataFormat::PwgRaster,
@@ -808,6 +1266,65 @@ mod tests {
     }
 
     #[test]
+    fn should_stream_complete_ivec_and_bjraster3_job_over_loopback_bjnp_session() {
+        let mock = MockBjnpPrinter::spawn("00000077");
+
+        let mut args = sample_args_test_page();
+        args.protocol = CliPrintProtocol::Bjraster3;
+        args.halftone = CliHalftone::Bayer;
+        args.pages = 1;
+        args.paper_size = "a6".to_string();
+        args.media_type = "plain".to_string();
+        args.mono = false;
+        args.duplex = CliDuplex::Off;
+
+        let job = prepare_bj_print_job(&args).unwrap();
+        let meta = IvecJobMetadata {
+            job_name: "Loopback BJRaster3".to_string(),
+            user_name: "tester".to_string(),
+            computer_name: "localhost".to_string(),
+            job_description: "integration".to_string(),
+        };
+
+        let assigned_id = execute_bjraster3_print_job(
+            Ipv4Addr::LOCALHOST,
+            mock.port,
+            Duration::from_secs(3),
+            &meta,
+            &job,
+        )
+        .unwrap();
+        assert_eq!(assigned_id, "00000077");
+
+        let wire = mock.finish();
+        let expected_start = build_start_job("00000001", true, Some(&meta));
+        let expected_shift = build_mode_shift_enter("00000077");
+        let expected_end = build_end_job("00000077");
+
+        assert!(wire.starts_with(expected_start.as_bytes()));
+        assert!(wire.ends_with(expected_end.as_bytes()));
+
+        let shift_pos = wire
+            .windows(expected_shift.len())
+            .position(|w| w == expected_shift.as_bytes())
+            .expect("wire stream must contain IVEC ModeShift(1) with jobID 00000077");
+        let bj_start = shift_pos + expected_shift.len();
+        let bj_end = wire.len() - expected_end.len();
+        let bj_slice = &wire[bj_start..bj_end];
+        assert_eq!(bj_slice, job.encoded.bytes.as_slice());
+
+        // Losslessly decode the exact BJRaster3 bytes received over BJNP TCP!
+        let decoded = decode_bj_job(bj_slice).unwrap();
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].dpi, (600, 600));
+        assert_eq!(decoded[0].channel_spec, BjChannelSpec::Cmyk2Bit);
+        assert_eq!(decoded[0].geometry.area_width_px, 2320);
+        assert_eq!(decoded[0].geometry.area_height_px, 3308);
+        assert_eq!(decoded[0].is_last_page, Some(true));
+        assert_eq!(decoded[0].page_id, 1);
+    }
+
+    #[test]
     fn should_decode_png_with_alpha_onto_white_and_reload_pwg_output() {
         let dir = std::env::temp_dir().join(format!(
             "printmaster_test_{}",
@@ -825,6 +1342,8 @@ mod tests {
 
         let args = PrintArgs {
             files: vec![png_path.clone()],
+            protocol: CliPrintProtocol::Pwg,
+            halftone: CliHalftone::FloydSteinberg,
             test_page: false,
             pages: 1,
             paper_size: "a6".to_string(),

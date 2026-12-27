@@ -416,12 +416,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "printmaster-bjraster3"
+version = "0.1.0"
+dependencies = [
+ "printmaster-pwg-raster",
+ "serde",
+ "thiserror",
+]
+
+[[package]]
 name = "printmaster-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
  "image",
+ "printmaster-bjraster3",
  "printmaster-ivec",
  "printmaster-pwg-raster",
  "printmaster-transport",
