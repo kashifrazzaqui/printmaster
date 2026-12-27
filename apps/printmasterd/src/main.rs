@@ -3,7 +3,9 @@
 
 mod backend;
 mod mdns;
+mod notify;
 mod server;
+mod state;
 
 use anyhow::{Context, Result};
 use backend::{BackendConfig, CanonBackend, WireProtocol};
@@ -165,6 +167,30 @@ async fn main() -> Result<()> {
                 let b_r = Arc::clone(&b);
                 let e_r = Arc::clone(&e);
                 let _ = tokio::task::spawn_blocking(move || b_r.refresh_telemetry(&e_r)).await;
+            }
+        });
+    }
+
+    // Opt-in ADF Auto-Scan watcher: only polls `/eSCL/ScannerStatus` while enabled in live mode.
+    {
+        let b = Arc::clone(&backend);
+        tokio::spawn(async move {
+            let mut was_loaded = false;
+            let mut interval = tokio::time::interval(Duration::from_secs(4));
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                let b_tick = Arc::clone(&b);
+                let prev = was_loaded;
+                if let Ok(next_loaded) = tokio::task::spawn_blocking(move || {
+                    let mut state = prev;
+                    b_tick.poll_adf_auto_scan_tick(&mut state);
+                    state
+                })
+                .await
+                {
+                    was_loaded = next_loaded;
+                }
             }
         });
     }

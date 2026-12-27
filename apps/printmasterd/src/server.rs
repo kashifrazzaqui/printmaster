@@ -2,9 +2,11 @@
 //! and the embedded companion Web UI (`GET /`).
 
 use crate::backend::{
-    BackendApiError, CanonBackend, MaintenanceRequest, ScanDocumentSummary, ScanPageSummary,
-    ScanRequest, SettingsRequest, TelemetrySnapshot, WireProtocol,
+    AutomationsUpdateRequest, BackendApiError, CanonBackend, CopyRequest, MaintenanceRequest,
+    NozzleConfigRequest, NozzleStripRequest, ScanDocumentSummary, ScanPageSummary, ScanRequest,
+    SettingsRequest, TelemetrySnapshot, WireProtocol,
 };
+use crate::state::{AdfAutoScanConfig, NotificationConfig, NozzleGuardianStatus};
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::{HeaderValue, StatusCode, header};
@@ -51,6 +53,10 @@ struct FullStateResponse {
     jobs: Vec<IppJobRecord>,
     scan_pages: Vec<ScanPageSummary>,
     scan_documents: Vec<ScanDocumentSummary>,
+    nozzle_guardian: NozzleGuardianStatus,
+    adf_auto_scan: AdfAutoScanConfig,
+    notifications: NotificationConfig,
+    hold_mode: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -114,6 +120,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/scan/clear", post(api_clear_scans))
         .route("/api/scan/pages/{id}", get(api_get_scan_page))
         .route("/api/scan/documents/{id}", get(api_get_scan_document))
+        .route("/api/copy", post(api_copy))
+        .route("/api/nozzle-guardian/strip", post(api_nozzle_strip))
+        .route("/api/nozzle-guardian/config", post(api_nozzle_config))
+        .route("/api/automations", post(api_automations))
+        .route("/api/notifications/test", post(api_test_notification))
         .layer(DefaultBodyLimit::max(MAX_IPP_BODY_BYTES))
         .with_state(state)
 }
@@ -171,6 +182,8 @@ async fn handle_ipp(State(state): State<AppState>, body: Bytes) -> Response {
 
 fn build_full_state(state: &AppState) -> FullStateResponse {
     let cfg = state.backend.config();
+    let pers = state.backend.persistent_state();
+    let ng = state.backend.nozzle_guardian_status();
     FullStateResponse {
         daemon: DaemonInfo {
             live_mode: cfg.live_mode,
@@ -183,6 +196,10 @@ fn build_full_state(state: &AppState) -> FullStateResponse {
         jobs: state.engine.list_jobs(),
         scan_pages: state.backend.list_scan_pages(),
         scan_documents: state.backend.list_scan_documents(),
+        nozzle_guardian: ng,
+        adf_auto_scan: pers.adf_auto_scan,
+        notifications: pers.notifications,
+        hold_mode: pers.hold_mode,
     }
 }
 
@@ -486,6 +503,52 @@ async fn api_get_scan_page(State(state): State<AppState>, Path(id): Path<u64>) -
     resp
 }
 
+async fn api_copy(State(state): State<AppState>, Json(req): Json<CopyRequest>) -> Response {
+    let backend = Arc::clone(&state.backend);
+    match tokio::task::spawn_blocking(move || backend.handle_copy(&req)).await {
+        Ok(Ok(resp)) => (StatusCode::OK, Json(resp)).into_response(),
+        Ok(Err(e)) => api_error_response(e),
+        Err(e) => api_error_response(BackendApiError::internal(e.to_string())),
+    }
+}
+
+async fn api_nozzle_strip(
+    State(state): State<AppState>,
+    Json(req): Json<NozzleStripRequest>,
+) -> Response {
+    let backend = Arc::clone(&state.backend);
+    match tokio::task::spawn_blocking(move || backend.handle_nozzle_strip(&req)).await {
+        Ok(Ok(resp)) => (StatusCode::OK, Json(resp)).into_response(),
+        Ok(Err(e)) => api_error_response(e),
+        Err(e) => api_error_response(BackendApiError::internal(e.to_string())),
+    }
+}
+
+async fn api_nozzle_config(
+    State(state): State<AppState>,
+    Json(req): Json<NozzleConfigRequest>,
+) -> Response {
+    match state.backend.update_nozzle_config(&req) {
+        Ok(st) => (StatusCode::OK, Json(st)).into_response(),
+        Err(e) => api_error_response(e),
+    }
+}
+
+async fn api_automations(
+    State(state): State<AppState>,
+    Json(req): Json<AutomationsUpdateRequest>,
+) -> Response {
+    match state.backend.update_automations(&req) {
+        Ok(st) => (StatusCode::OK, Json(st)).into_response(),
+        Err(e) => api_error_response(e),
+    }
+}
+
+async fn api_test_notification(State(state): State<AppState>) -> Json<serde_json::Value> {
+    let sent = state.backend.send_test_notification();
+    Json(serde_json::json!({ "sent": sent }))
+}
+
 fn api_error_response(err: BackendApiError) -> Response {
     let code = StatusCode::from_u16(err.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     (code, Json(ApiErrorBody { error: err.message })).into_response()
@@ -501,15 +564,23 @@ mod tests {
     async fn spawn_test_server() -> (String, tokio::task::JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let backend = Arc::new(CanonBackend::new(BackendConfig {
-            printer_ip: None,
-            bjnp_port: 8611,
-            http_port: 80,
-            timeout: Duration::from_secs(2),
-            protocol: WireProtocol::Bjraster3,
-            halftone: HalftoneAlgorithm::OrderedBayer8x8,
-            live_mode: false,
-        }));
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "pm_srv_test_{}_{}",
+            std::process::id(),
+            crate::state::now_unix_secs()
+        ));
+        let backend = Arc::new(CanonBackend::with_data_dir(
+            BackendConfig {
+                printer_ip: None,
+                bjnp_port: 8611,
+                http_port: 80,
+                timeout: Duration::from_secs(2),
+                protocol: WireProtocol::Bjraster3,
+                halftone: HalftoneAlgorithm::OrderedBayer8x8,
+                live_mode: false,
+            },
+            tmp_dir,
+        ));
         let cfg = PrinterConfig::default_mb5150("127.0.0.1", port);
         let engine = Arc::new(IppPrinterEngine::new(cfg, backend.clone()));
         let app = build_router(AppState { engine, backend });
@@ -700,6 +771,50 @@ mod tests {
                 .send(br#"{"source":"platen","dpi":0,"execute":false}"#.as_slice())
                 .unwrap();
             assert_eq!(r_bad.status().as_u16(), 400);
+
+            // 8. 1-Click Photocopy preview succeeds; live execute blocked with 403 in dry-run mode.
+            let mut r_copy = agent_c
+                .post(&format!("{base_c}/api/copy"))
+                .header("Content-Type", "application/json")
+                .send(
+                    br#"{"source":"adf-duplex","mono":true,"duplex_out":"long-edge","copies":2,"drop_blank":true,"execute":false}"#
+                        .as_slice(),
+                )
+                .unwrap();
+            assert_eq!(r_copy.status().as_u16(), 200);
+            let cv: serde_json::Value =
+                serde_json::from_str(&r_copy.body_mut().read_to_string().unwrap()).unwrap();
+            assert_eq!(cv["dry_run"], true);
+            assert_eq!(cv["copies"], 2);
+
+            let r_copy_live = agent_c
+                .post(&format!("{base_c}/api/copy"))
+                .header("Content-Type", "application/json")
+                .send(br#"{"source":"platen","execute":true}"#.as_slice())
+                .unwrap();
+            assert_eq!(r_copy_live.status().as_u16(), 403);
+
+            // 9. Nozzle Guardian 3 mm micro-strip preview & config update work cleanly.
+            let mut r_ng = agent_c
+                .post(&format!("{base_c}/api/nozzle-guardian/strip"))
+                .header("Content-Type", "application/json")
+                .send(br#"{"slot":2,"paper_size":"a4","execute":false}"#.as_slice())
+                .unwrap();
+            assert_eq!(r_ng.status().as_u16(), 200);
+            let nv: serde_json::Value =
+                serde_json::from_str(&r_ng.body_mut().read_to_string().unwrap()).unwrap();
+            assert_eq!(nv["slot_used"], 2);
+            assert!(nv["wire_bytes"].as_u64().unwrap() < 16384);
+
+            let mut r_auto = agent_c
+                .post(&format!("{base_c}/api/automations"))
+                .header("Content-Type", "application/json")
+                .send(br#"{"hold_mode":true}"#.as_slice())
+                .unwrap();
+            assert_eq!(r_auto.status().as_u16(), 200);
+            let av: serde_json::Value =
+                serde_json::from_str(&r_auto.body_mut().read_to_string().unwrap()).unwrap();
+            assert_eq!(av["hold_mode"], true);
         })
         .await
         .unwrap();

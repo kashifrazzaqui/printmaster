@@ -4,6 +4,11 @@
 //! maintenance (IVEC + BJL), persistent device settings (IVEC + BJL MSI), and
 //! eSCL v2.5 scanning to the workspace protocol crates without stubs or faked state.
 
+use crate::notify::MacNotifier;
+use crate::state::{
+    AdfAutoScanConfig, NotificationConfig, NozzleGuardianStatus, PersistentDaemonState,
+    now_unix_secs,
+};
 use printmaster_bjraster3::{
     BjDuplexMode, BjJobOptions, BjMediaType, BjQuality, HalftoneAlgorithm,
     encode_job as encode_bj_job,
@@ -12,9 +17,6 @@ use printmaster_escl::{
     EsclClient, ScanColorMode, ScanContentType, ScanFormat, ScanIntent, ScanRegion, ScanSettings,
     ScanSource, ScannerCapabilities, ScannerStatus, build_scan_settings_xml,
     validate_scan_settings,
-};
-use printmaster_scan_pipeline::{
-    OcrStatus, RawScanPage, ScanPipelineOptions, process_scanned_pages,
 };
 use printmaster_ipp_server::{
     IppPrinterEngine, IppPrinterState, JobDispatchRequest, JobDispatchResult, MarkerSupply,
@@ -29,16 +31,22 @@ use printmaster_ivec::{
     build_start_job, parse_operation_response, parse_status_response,
 };
 use printmaster_pwg_raster::{
-    DuplexRotationPolicy, MediaType, PaperSize, PwgColorSpace, PwgPageHeader, PwgPrintQuality,
-    RasterImage, decode_packbits_plane, encode_single_page, into_fitted, into_rotated_180,
-    into_sgray, into_srgb, reframe_raw_pwg_page, split_pwg_pages, validate_media_combination,
+    DuplexRotationPolicy, MediaType, NOZZLE_STRIP_SLOTS, PaperSize, PwgColorSpace, PwgPageHeader,
+    PwgPrintQuality, RasterImage, decode_packbits_plane, encode_single_page, into_fitted,
+    into_rotated_180, into_sgray, into_srgb, reframe_raw_pwg_page, render_nozzle_micro_strip,
+    split_pwg_pages, validate_media_combination,
+};
+use printmaster_scan_pipeline::{
+    OcrStatus, RawScanPage, ScanPipelineOptions, process_scanned_pages,
 };
 use printmaster_transport::{
     BjnpClient, DeviceId, JobMetadata, PrinterSession, RAW_TCP_PRINT_PORT, RawTcpSession,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
+use std::fs;
 use std::net::Ipv4Addr;
+use std::path::PathBuf;
 use std::sync::{Mutex, RwLock, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -282,6 +290,104 @@ pub struct ScanResponse {
     pub document: Option<ScanDocumentSummary>,
 }
 
+/// Request payload for `POST /api/copy` (1-click Photocopy).
+#[derive(Debug, Clone, Deserialize)]
+pub struct CopyRequest {
+    #[serde(default = "default_scan_source")]
+    pub source: String,
+    #[serde(default = "default_scan_dpi")]
+    pub dpi: u32,
+    #[serde(default)]
+    pub mono: bool,
+    #[serde(default = "default_copy_duplex")]
+    pub duplex_out: String,
+    #[serde(default = "default_copy_paper")]
+    pub paper_size: String,
+    #[serde(default = "default_copy_count")]
+    pub copies: u32,
+    #[serde(default = "default_copy_quality")]
+    pub quality: String,
+    #[serde(default = "default_true_flag")]
+    pub background_reduction: bool,
+    #[serde(default)]
+    pub drop_blank: bool,
+    #[serde(default = "default_true_flag")]
+    pub deskew: bool,
+    #[serde(default = "default_true_flag")]
+    pub enhance_contrast: bool,
+    #[serde(default)]
+    pub execute: bool,
+}
+
+fn default_copy_duplex() -> String {
+    "off".to_string()
+}
+fn default_copy_paper() -> String {
+    "a4".to_string()
+}
+fn default_copy_count() -> u32 {
+    1
+}
+fn default_copy_quality() -> String {
+    "standard".to_string()
+}
+fn default_true_flag() -> bool {
+    true
+}
+
+/// Response payload for `POST /api/copy`.
+#[derive(Debug, Clone, Serialize)]
+pub struct CopyResponse {
+    pub dry_run: bool,
+    pub executed: bool,
+    pub scan_settings: ScanSettings,
+    pub scan_xml: String,
+    pub paper_size: String,
+    pub mono: bool,
+    pub duplex_out: String,
+    pub copies: u32,
+    pub pages_scanned: usize,
+    pub dropped_blank_pages: Vec<u32>,
+    pub pages_printed: usize,
+    pub wire_bytes: usize,
+}
+
+/// Request payload for `POST /api/nozzle-guardian/strip`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct NozzleStripRequest {
+    pub slot: Option<u8>,
+    #[serde(default = "default_copy_paper")]
+    pub paper_size: String,
+    #[serde(default)]
+    pub execute: bool,
+}
+
+/// Response payload for `POST /api/nozzle-guardian/strip`.
+#[derive(Debug, Clone, Serialize)]
+pub struct NozzleStripResponse {
+    pub dry_run: bool,
+    pub executed: bool,
+    pub slot_used: u8,
+    pub next_slot: u8,
+    pub wire_bytes: usize,
+    pub status: NozzleGuardianStatus,
+}
+
+/// Request payload for `POST /api/nozzle-guardian/config`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct NozzleConfigRequest {
+    pub dormant_threshold_days: Option<u32>,
+    pub next_strip_slot: Option<u8>,
+}
+
+/// Request payload for `POST /api/automations`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct AutomationsUpdateRequest {
+    pub adf_auto_scan: Option<AdfAutoScanConfig>,
+    pub notifications: Option<NotificationConfig>,
+    pub hold_mode: Option<bool>,
+}
+
 /// Error returned by backend API operations with an appropriate HTTP status code.
 #[derive(Debug, Clone)]
 pub struct BackendApiError {
@@ -322,6 +428,9 @@ impl BackendApiError {
 /// Live Canon MAXIFY MB5150 backend shared across IPP 2.0 and Web UI routes.
 pub struct CanonBackend {
     config: BackendConfig,
+    data_dir: PathBuf,
+    persistent: RwLock<PersistentDaemonState>,
+    notifier: MacNotifier,
     telemetry: RwLock<TelemetrySnapshot>,
     scan_pages: RwLock<(u64, VecDeque<StoredScanPage>)>,
     scan_docs: RwLock<(u64, VecDeque<StoredScanDocument>)>,
@@ -330,17 +439,55 @@ pub struct CanonBackend {
 
 impl CanonBackend {
     pub fn new(config: BackendConfig) -> Self {
+        let data_dir = PersistentDaemonState::default_data_dir();
+        Self::with_data_dir(config, data_dir)
+    }
+
+    pub fn with_data_dir(config: BackendConfig, data_dir: PathBuf) -> Self {
+        let persistent = PersistentDaemonState::load_from_dir(&data_dir);
         let initial = TelemetrySnapshot {
             printer_host: config.printer_ip.map(|ip| ip.to_string()),
             ..TelemetrySnapshot::default()
         };
         Self {
             config,
+            data_dir,
+            persistent: RwLock::new(persistent),
+            notifier: MacNotifier::new(),
             telemetry: RwLock::new(initial),
             scan_pages: RwLock::new((1, VecDeque::new())),
             scan_docs: RwLock::new((1, VecDeque::new())),
             last_wake_attempt: Mutex::new(None),
         }
+    }
+
+    pub fn persistent_state(&self) -> PersistentDaemonState {
+        self.persistent
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn nozzle_guardian_status(&self) -> NozzleGuardianStatus {
+        self.persistent_state()
+            .nozzle_guardian
+            .snapshot(now_unix_secs())
+    }
+
+    fn mutate_persistent(&self, f: impl FnOnce(&mut PersistentDaemonState)) {
+        if let Ok(mut guard) = self.persistent.write() {
+            f(&mut guard);
+            let _ = guard.save_to_dir(&self.data_dir);
+        }
+    }
+
+    pub fn send_test_notification(&self) -> bool {
+        self.notifier.send_dedup(
+            "test",
+            "Notifications Active",
+            "PrintMaster alerts are connected to macOS Notification Center.",
+            Duration::ZERO,
+        )
     }
 
     pub fn config(&self) -> &BackendConfig {
@@ -479,6 +626,7 @@ impl CanonBackend {
         if let Some(ref st) = printer_status {
             let rt = map_printer_status_to_ipp(st);
             engine.update_runtime_state(rt);
+            self.evaluate_telemetry_alerts(st);
         }
 
         let snap = TelemetrySnapshot {
@@ -817,6 +965,22 @@ impl CanonBackend {
             None
         };
 
+        let notif = self.persistent_state().notifications;
+        if notif.enabled && notif.on_scan_complete {
+            let msg = format!(
+                "Scanned {} page(s) ({} blank dropped){}",
+                summaries.len(),
+                processed.dropped_blank_pages.len(),
+                if doc_summary.is_some() {
+                    " — searchable PDF ready"
+                } else {
+                    ""
+                }
+            );
+            self.notifier
+                .send_dedup("scan_done", "Scan Complete", &msg, Duration::ZERO);
+        }
+
         Ok(ScanResponse {
             dry_run: false,
             executed: true,
@@ -828,6 +992,552 @@ impl CanonBackend {
             ocr_preview,
             document: doc_summary,
         })
+    }
+
+    /// Preview or execute a 1-Click Photocopy (scan flatbed / duplex ADF -> clean up -> print direct).
+    pub fn handle_copy(&self, req: &CopyRequest) -> Result<CopyResponse, BackendApiError> {
+        let source = ScanSource::from_name(&req.source)
+            .map_err(|e| BackendApiError::bad_request(e.to_string()))?;
+        let paper_size = PaperSize::from_name(&req.paper_size)
+            .map_err(|e| BackendApiError::bad_request(e.to_string()))?;
+        let duplex_out = match req.duplex_out.trim().to_ascii_lowercase().as_str() {
+            "off" | "one-sided" => DuplexMode::Off,
+            "long-edge" | "two-sided-long-edge" => DuplexMode::LongEdge,
+            "short-edge" | "two-sided-short-edge" => DuplexMode::ShortEdge,
+            other => {
+                return Err(BackendApiError::bad_request(format!(
+                    "invalid duplex_out {other:?} (expected off, long-edge, or short-edge)"
+                )));
+            }
+        };
+        let (canvas_w, canvas_h) =
+            validate_media_combination(paper_size, MediaType::Plain, duplex_out.is_enabled())
+                .map_err(|e| BackendApiError::bad_request(e.to_string()))?;
+        let copies = req.copies.clamp(1, 99);
+        let region_name = match paper_size {
+            PaperSize::Letter => "letter",
+            PaperSize::A5 => "a5",
+            _ => "a4",
+        };
+        let max_b = ScanRegion::mb5150_max(source);
+        let region = ScanRegion::from_name(region_name, max_b.width, max_b.height)
+            .map_err(|e| BackendApiError::bad_request(e.to_string()))?;
+
+        let scan_settings = ScanSettings {
+            version: "2.5".to_string(),
+            source,
+            dpi: req.dpi,
+            color_mode: if req.mono {
+                ScanColorMode::Grayscale8
+            } else {
+                ScanColorMode::Rgb24
+            },
+            format: ScanFormat::Jpeg,
+            intent: Some(ScanIntent::Document),
+            region,
+            compression_factor: Some(1),
+            sharpen: Some(0),
+            include_document_format_ext: true,
+            background_reduction: req.background_reduction,
+            content_type: None,
+        };
+
+        let cached_caps = self.telemetry().scanner_capabilities;
+        validate_scan_settings(&scan_settings, cached_caps.as_ref())
+            .map_err(|e| BackendApiError::bad_request(e.to_string()))?;
+        let scan_xml = build_scan_settings_xml(&scan_settings)
+            .map_err(|e| BackendApiError::bad_request(e.to_string()))?;
+
+        if !req.execute {
+            return Ok(CopyResponse {
+                dry_run: true,
+                executed: false,
+                scan_settings,
+                scan_xml,
+                paper_size: paper_size.pwg_name().to_string(),
+                mono: req.mono,
+                duplex_out: req.duplex_out.clone(),
+                copies,
+                pages_scanned: 0,
+                dropped_blank_pages: vec![],
+                pages_printed: 0,
+                wire_bytes: 0,
+            });
+        }
+
+        if !self.config.live_mode {
+            return Err(BackendApiError::forbidden(
+                "daemon is running in safe dry-run mode (restart with --live to execute photocopies)",
+            ));
+        }
+
+        let ip = self.config.printer_ip.ok_or_else(|| {
+            BackendApiError::unavailable("no printer IP configured for live photocopy")
+        })?;
+        let escl = EsclClient::new(ip.to_string())
+            .with_port(self.config.http_port)
+            .with_timeout(self.config.timeout);
+        let scanned = escl
+            .scan_all(&scan_settings, true)
+            .map_err(|e| BackendApiError::unavailable(e.to_string()))?;
+        let pages_scanned = scanned.len();
+
+        let raw_inputs: Vec<RawScanPage> = scanned
+            .into_iter()
+            .map(|p| RawScanPage {
+                page_number: p.page_number,
+                content_type: p.content_type,
+                bytes: p.bytes,
+            })
+            .collect();
+        let processed = process_scanned_pages(
+            &raw_inputs,
+            &ScanPipelineOptions {
+                drop_blank: req.drop_blank,
+                deskew: req.deskew,
+                enhance_contrast: req.enhance_contrast,
+                ocr: false,
+                merge_pdf: false,
+                dpi: req.dpi,
+                ..ScanPipelineOptions::default()
+            },
+        )
+        .map_err(|e| BackendApiError::internal(e.to_string()))?;
+
+        let target_cs = if req.mono {
+            PwgColorSpace::Sgray
+        } else {
+            PwgColorSpace::Srgb
+        };
+        let quality_pwg = if req.quality.eq_ignore_ascii_case("fine") {
+            PwgPrintQuality::High
+        } else {
+            PwgPrintQuality::Normal
+        };
+        let quality_ivec = if req.quality.eq_ignore_ascii_case("fine") {
+            PrintQuality::Best
+        } else {
+            PrintQuality::Normal
+        };
+        let header = PwgPageHeader::for_mb5150(
+            paper_size,
+            MediaType::Plain,
+            target_cs,
+            quality_pwg,
+            duplex_out.is_enabled(),
+            matches!(duplex_out, DuplexMode::ShortEdge),
+        )
+        .map_err(|e| BackendApiError::internal(e.to_string()))?;
+        let rotation = match duplex_out {
+            DuplexMode::LongEdge => DuplexRotationPolicy::CanonIvecOddPages180,
+            DuplexMode::Off | DuplexMode::ShortEdge => DuplexRotationPolicy::None,
+        };
+
+        let mut base_rasters = Vec::with_capacity(processed.pages.len());
+        for p in &processed.pages {
+            let dyn_img = image::load_from_memory(&p.bytes)
+                .map_err(|e| BackendApiError::internal(format!("decode copy page: {e}")))?;
+            let rgb = dyn_img.into_rgb8();
+            let (w, h) = rgb.dimensions();
+            let img = RasterImage::new(w, h, PwgColorSpace::Srgb, rgb.into_raw())
+                .map_err(|e| BackendApiError::internal(e.to_string()))?;
+            let fitted = into_fitted(img, canvas_w, canvas_h)
+                .map_err(|e| BackendApiError::internal(e.to_string()))?;
+            let colored = if req.mono {
+                into_sgray(fitted)
+            } else {
+                into_srgb(fitted)
+            };
+            base_rasters.push(colored);
+        }
+
+        let meta = daemon_ivec_meta("PrintMaster Photocopy");
+        let ivec_cfg = PrintJobConfig {
+            paper_size: paper_size.pwg_name().to_string(),
+            paper_type: MediaType::Plain.pwg_name().to_string(),
+            borderless: false,
+            color_mode: if req.mono {
+                PrintColorMode::Monochrome
+            } else {
+                PrintColorMode::Color
+            },
+            duplex: duplex_out,
+            quality: Some(quality_ivec),
+        };
+        let total_pages = base_rasters.len() * (copies as usize);
+        let (mut session, is_sleeping) = self
+            .open_print_session(ip, &meta)
+            .map_err(BackendApiError::unavailable)?;
+        let wire_bytes = stream_ivec_pages(
+            &mut *session,
+            is_sleeping,
+            &meta,
+            &ivec_cfg,
+            SendDataFormat::PwgRaster,
+            total_pages,
+            |tx| {
+                let mut pnum = 0u32;
+                for _ in 0..copies {
+                    for base in &base_rasters {
+                        pnum += 1;
+                        let oriented = if rotation.should_rotate_page(pnum) {
+                            into_rotated_180(base.clone())
+                        } else {
+                            base.clone()
+                        };
+                        let res = encode_single_page(&header, &oriented.pixels)
+                            .map_err(|e| e.to_string());
+                        let is_err = res.is_err();
+                        if tx.send(res).is_err() || is_err {
+                            return;
+                        }
+                    }
+                }
+            },
+        )
+        .map_err(BackendApiError::unavailable)?;
+
+        self.mutate_persistent(|st| {
+            st.nozzle_guardian.record_print(req.mono, now_unix_secs());
+        });
+        let notif = self.persistent_state().notifications;
+        if notif.enabled && notif.on_job_complete {
+            self.notifier.send_dedup(
+                "copy_done",
+                "Photocopy Complete",
+                &format!("Printed {total_pages} page(s) from {pages_scanned} scanned."),
+                Duration::ZERO,
+            );
+        }
+
+        Ok(CopyResponse {
+            dry_run: false,
+            executed: true,
+            scan_settings,
+            scan_xml,
+            paper_size: paper_size.pwg_name().to_string(),
+            mono: req.mono,
+            duplex_out: req.duplex_out.clone(),
+            copies,
+            pages_scanned,
+            dropped_blank_pages: processed.dropped_blank_pages,
+            pages_printed: total_pages,
+            wire_bytes,
+        })
+    }
+
+    /// Preview or print a 3 mm CMYK Nozzle Guardian micro-strip to keep all 4 pigment channels clear.
+    pub fn handle_nozzle_strip(
+        &self,
+        req: &NozzleStripRequest,
+    ) -> Result<NozzleStripResponse, BackendApiError> {
+        let paper_size = PaperSize::from_name(&req.paper_size)
+            .map_err(|e| BackendApiError::bad_request(e.to_string()))?;
+        let header = PwgPageHeader::for_mb5150(
+            paper_size,
+            MediaType::Plain,
+            PwgColorSpace::Srgb,
+            PwgPrintQuality::Normal,
+            false,
+            false,
+        )
+        .map_err(|e| BackendApiError::bad_request(e.to_string()))?;
+
+        let st_now = self.persistent_state();
+        let slot = req
+            .slot
+            .unwrap_or(st_now.nozzle_guardian.next_strip_slot)
+            % NOZZLE_STRIP_SLOTS;
+        let strip_img = render_nozzle_micro_strip(header.width, header.height, slot);
+        let pwg = encode_single_page(&header, &strip_img.pixels)
+            .map_err(|e| BackendApiError::internal(e.to_string()))?;
+        let wire_bytes = pwg.len();
+
+        if !req.execute {
+            let status = st_now.nozzle_guardian.snapshot(now_unix_secs());
+            return Ok(NozzleStripResponse {
+                dry_run: true,
+                executed: false,
+                slot_used: slot,
+                next_slot: st_now.nozzle_guardian.next_strip_slot,
+                wire_bytes,
+                status,
+            });
+        }
+
+        if !self.config.live_mode {
+            return Err(BackendApiError::forbidden(
+                "daemon is running in safe dry-run mode (restart with --live to print micro-strip)",
+            ));
+        }
+        let ip = self.config.printer_ip.ok_or_else(|| {
+            BackendApiError::unavailable("no printer IP configured for Nozzle Guardian print")
+        })?;
+        let meta = daemon_ivec_meta(&format!("Nozzle Guardian Strip (Slot {slot})"));
+        let ivec_cfg = PrintJobConfig {
+            paper_size: paper_size.pwg_name().to_string(),
+            paper_type: MediaType::Plain.pwg_name().to_string(),
+            borderless: false,
+            color_mode: PrintColorMode::Color,
+            duplex: DuplexMode::Off,
+            quality: Some(PrintQuality::Normal),
+        };
+        let (mut session, is_sleeping) = self
+            .open_print_session(ip, &meta)
+            .map_err(BackendApiError::unavailable)?;
+        stream_ivec_pages(
+            &mut *session,
+            is_sleeping,
+            &meta,
+            &ivec_cfg,
+            SendDataFormat::PwgRaster,
+            1,
+            move |tx| {
+                let _ = tx.send(Ok(pwg));
+            },
+        )
+        .map_err(BackendApiError::unavailable)?;
+
+        let now = now_unix_secs();
+        self.mutate_persistent(|st| {
+            st.nozzle_guardian.record_micro_strip(slot, now);
+        });
+        let updated = self.persistent_state().nozzle_guardian;
+        let next_slot = updated.next_strip_slot;
+        let status = updated.snapshot(now);
+        Ok(NozzleStripResponse {
+            dry_run: false,
+            executed: true,
+            slot_used: slot,
+            next_slot,
+            wire_bytes,
+            status,
+        })
+    }
+
+    /// Update Nozzle Guardian threshold / slot settings.
+    pub fn update_nozzle_config(
+        &self,
+        req: &NozzleConfigRequest,
+    ) -> Result<NozzleGuardianStatus, BackendApiError> {
+        if let Some(days) = req.dormant_threshold_days {
+            if !(1..=60).contains(&days) {
+                return Err(BackendApiError::bad_request(
+                    "dormant_threshold_days must be between 1 and 60",
+                ));
+            }
+        }
+        self.mutate_persistent(|st| {
+            if let Some(days) = req.dormant_threshold_days {
+                st.nozzle_guardian.dormant_threshold_days = days;
+            }
+            if let Some(slot) = req.next_strip_slot {
+                st.nozzle_guardian.next_strip_slot = slot % NOZZLE_STRIP_SLOTS;
+            }
+        });
+        Ok(self.nozzle_guardian_status())
+    }
+
+    /// Update ADF Auto-Scan, macOS notification toggles, and Hold-Mode setting.
+    pub fn update_automations(
+        &self,
+        req: &AutomationsUpdateRequest,
+    ) -> Result<PersistentDaemonState, BackendApiError> {
+        if let Some(ref cfg) = req.adf_auto_scan {
+            if !matches!(cfg.dpi, 75 | 100 | 150 | 200 | 300 | 600) {
+                return Err(BackendApiError::bad_request(
+                    "adf_auto_scan.dpi must be one of 75, 100, 150, 200, 300, or 600",
+                ));
+            }
+            if cfg.output_dir.trim().is_empty() {
+                return Err(BackendApiError::bad_request(
+                    "adf_auto_scan.output_dir must not be empty",
+                ));
+            }
+        }
+        self.mutate_persistent(|st| {
+            if let Some(ref cfg) = req.adf_auto_scan {
+                let prev_saved = st.adf_auto_scan.last_saved_path.clone();
+                let prev_unix = st.adf_auto_scan.last_scan_unix;
+                let prev_err = st.adf_auto_scan.last_error.clone();
+                st.adf_auto_scan = cfg.clone();
+                if st.adf_auto_scan.last_saved_path.is_none() {
+                    st.adf_auto_scan.last_saved_path = prev_saved;
+                }
+                if st.adf_auto_scan.last_scan_unix.is_none() {
+                    st.adf_auto_scan.last_scan_unix = prev_unix;
+                }
+                if st.adf_auto_scan.last_error.is_none() {
+                    st.adf_auto_scan.last_error = prev_err;
+                }
+            }
+            if let Some(ref notif) = req.notifications {
+                st.notifications = notif.clone();
+            }
+            if let Some(hm) = req.hold_mode {
+                st.hold_mode = hm;
+            }
+        });
+        Ok(self.persistent_state())
+    }
+
+    /// Evaluate live telemetry against user notification preferences (low ink, jams, dormant nozzles).
+    fn evaluate_telemetry_alerts(&self, st: &PrinterStatus) {
+        let state = self.persistent_state();
+        let notif = &state.notifications;
+        if !notif.enabled {
+            return;
+        }
+        if notif.on_low_ink {
+            for m in &st.markers {
+                if let Some(lvl) = m.level {
+                    if lvl <= 15 {
+                        self.notifier.send_dedup(
+                            &format!("low_ink:{}", m.color),
+                            "Low Ink Warning",
+                            &format!(
+                                "{} cartridge ({}) is at {}%.",
+                                m.color,
+                                m.model.as_deref().unwrap_or("PGI-2500"),
+                                lvl
+                            ),
+                            Duration::from_secs(12 * 3600),
+                        );
+                    }
+                }
+            }
+        }
+        if notif.on_printer_error {
+            if let Some(ref b) = st.bscce {
+                for call in b.active_operator_calls() {
+                    let desc = call.description.as_deref().unwrap_or("Printer needs attention");
+                    self.notifier.send_dedup(
+                        &format!("doc:{}", call.code),
+                        "Printer Attention Needed",
+                        &format!("Support code {}: {desc}", call.code),
+                        Duration::from_secs(600),
+                    );
+                }
+            }
+        }
+        if notif.on_dormant_nozzle {
+            let ng = state.nozzle_guardian.snapshot(now_unix_secs());
+            if ng.any_dormant {
+                self.notifier.send_dedup(
+                    "dormant_nozzle",
+                    "Nozzle Guardian",
+                    &format!(
+                        "Channel(s) {} idle >= {} days. Open PrintMaster to run a 3 mm micro-strip.",
+                        ng.dormant_channels.join(", "),
+                        ng.dormant_threshold_days
+                    ),
+                    Duration::from_secs(24 * 3600),
+                );
+            }
+        }
+    }
+
+    /// Single poll tick for the opt-in ADF Auto-Scan watcher.
+    /// Triggers on rising edge (`empty -> loaded`) when enabled and in live mode.
+    pub fn poll_adf_auto_scan_tick(&self, was_loaded: &mut bool) {
+        if !self.config.live_mode {
+            *was_loaded = false;
+            return;
+        }
+        let cfg = self.persistent_state().adf_auto_scan;
+        if !cfg.enabled {
+            *was_loaded = false;
+            return;
+        }
+        let Some(ip) = self.config.printer_ip else {
+            return;
+        };
+        let escl = EsclClient::new(ip.to_string())
+            .with_port(self.config.http_port)
+            .with_timeout(self.config.timeout);
+        let Ok(status) = escl.get_status() else {
+            return;
+        };
+        let is_loaded = status.is_adf_loaded();
+        if !is_loaded {
+            *was_loaded = false;
+            return;
+        }
+        if *was_loaded || !status.is_idle() {
+            return;
+        }
+
+        // Rising edge detected! Mark loaded immediately and pause briefly so sheets settle.
+        *was_loaded = true;
+        std::thread::sleep(Duration::from_millis(1500));
+
+        let scan_req = ScanRequest {
+            source: if cfg.duplex {
+                "adf-duplex".to_string()
+            } else {
+                "adf".to_string()
+            },
+            dpi: cfg.dpi,
+            color: cfg.color.clone(),
+            format: "pdf".to_string(),
+            region: "a4".to_string(),
+            intent: "document".to_string(),
+            content_type: None,
+            compression: 1,
+            sharpen: 0,
+            background_reduction: cfg.background_reduction,
+            drop_blank: cfg.drop_blank,
+            deskew: cfg.deskew,
+            enhance_contrast: false,
+            ocr: cfg.ocr,
+            merge_pdf: true,
+            execute: true,
+        };
+
+        match self.handle_scan(&scan_req) {
+            Ok(resp) => {
+                if let Some(doc_summary) = resp.document {
+                    if let Some(stored) = self.get_scan_document(doc_summary.id) {
+                        let out_dir = PathBuf::from(&cfg.output_dir);
+                        let now = now_unix_secs();
+                        let out_path = out_dir.join(format!("adf_scan_{now}.pdf"));
+                        match fs::create_dir_all(&out_dir).and_then(|_| fs::write(&out_path, &stored.bytes)) {
+                            Ok(()) => {
+                                let saved_str = out_path.display().to_string();
+                                self.mutate_persistent(|st| {
+                                    st.adf_auto_scan.last_saved_path = Some(saved_str.clone());
+                                    st.adf_auto_scan.last_scan_unix = Some(now);
+                                    st.adf_auto_scan.last_error = None;
+                                });
+                                let notif = self.persistent_state().notifications;
+                                if notif.enabled && notif.on_scan_complete {
+                                    self.notifier.send_dedup(
+                                        "adf_auto_scan",
+                                        "ADF Auto-Scan Saved",
+                                        &format!(
+                                            "Saved {} page(s) to {}",
+                                            doc_summary.page_count, saved_str
+                                        ),
+                                        Duration::ZERO,
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                let msg = format!("failed to write {}: {e}", out_path.display());
+                                self.mutate_persistent(|st| {
+                                    st.adf_auto_scan.last_error = Some(msg);
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                self.mutate_persistent(|st| {
+                    st.adf_auto_scan.last_error = Some(e.message);
+                });
+            }
+        }
     }
 
     fn send_ivec_bjl(
@@ -1309,7 +2019,29 @@ impl PrintDispatcher for CanonBackend {
         } else {
             (self.config.protocol, self.config.halftone, true)
         };
-        self.dispatch_with_protocol(&req, proto, halftone, allow_live)
+        let result = self.dispatch_with_protocol(&req, proto, halftone, allow_live)?;
+        if !result.dry_run {
+            let mono = matches!(
+                req.ticket.color_mode.to_ascii_lowercase().as_str(),
+                "monochrome" | "auto-monochrome" | "process-monochrome" | "bi-level"
+            );
+            self.mutate_persistent(|st| {
+                st.nozzle_guardian.record_print(mono, now_unix_secs());
+            });
+            let notif = self.persistent_state().notifications;
+            if notif.enabled && notif.on_job_complete {
+                self.notifier.send_dedup(
+                    "print_done",
+                    "Print Complete",
+                    &format!(
+                        "{} ({} page(s), {})",
+                        req.ticket.job_name, result.pages_printed, result.wire_protocol
+                    ),
+                    Duration::ZERO,
+                );
+            }
+        }
+        Ok(result)
     }
 }
 

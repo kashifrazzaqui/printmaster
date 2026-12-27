@@ -1,10 +1,12 @@
 //! `printmaster` CLI — discover, inspect, configure, maintain, and print to Canon MAXIFY MB5150 printers.
 
+mod copy_cmd;
 mod print_cmd;
 mod scan_cmd;
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use copy_cmd::{CopyArgs, run_copy};
 use print_cmd::{PrintArgs, run_print};
 use scan_cmd::{ScanArgs, run_scan};
 use printmaster_ivec::{
@@ -94,6 +96,9 @@ enum Commands {
 
     /// Inspect scanner status/capabilities or run flatbed / single-pass duplex ADF scans over eSCL v2.5.
     Scan(ScanArgs),
+
+    /// 1-Click Photocopy: scan from flatbed or duplex ADF and print directly (dry-run by default).
+    Copy(CopyArgs),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -311,6 +316,15 @@ fn main() -> Result<()> {
             default_ivec_meta,
         ),
         Commands::Scan(args) => run_scan(
+            host.as_deref(),
+            port,
+            http_port,
+            timeout,
+            json,
+            args,
+            resolve_target_ip,
+        ),
+        Commands::Copy(args) => run_copy(
             host.as_deref(),
             port,
             http_port,

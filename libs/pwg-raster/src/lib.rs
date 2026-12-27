@@ -7,6 +7,7 @@
 pub mod error;
 pub mod header;
 pub mod media;
+pub mod nozzle_strip;
 pub mod packbits;
 pub mod test_page;
 pub mod transform;
@@ -19,6 +20,7 @@ pub use header::{
 pub use media::{
     MB5150_PWG_DPI, MarginsHundredthsMm, MediaType, PaperSize, validate_media_combination,
 };
+pub use nozzle_strip::{NOZZLE_STRIP_SLOTS, render_nozzle_micro_strip};
 pub use packbits::{
     PwgPage, RawPwgPage, decode_document, decode_packbits_plane, encode_document,
     encode_packbits_plane, encode_single_page, reframe_raw_pwg_page, scan_packbits_plane_len,
