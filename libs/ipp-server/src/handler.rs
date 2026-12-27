@@ -39,6 +39,7 @@ pub const SUPPORTED_MEDIA: &[&str] = &[
 /// Supported IPP `media-type` tokens (exposing all Canon MB5150 media types).
 pub const SUPPORTED_MEDIA_TYPES: &[&str] = &[
     "stationery",
+    "photographic",
     "photographic-glossy",
     "custom-media-type-canon-3",
     "custom-media-type-canon-17",
@@ -54,8 +55,33 @@ pub const SUPPORTED_MEDIA_TYPES: &[&str] = &[
 /// Supported `sides` keywords.
 pub const SUPPORTED_SIDES: &[&str] = &["one-sided", "two-sided-long-edge", "two-sided-short-edge"];
 
-/// Supported `print-color-mode` keywords.
-pub const SUPPORTED_COLOR_MODES: &[&str] = &["color", "monochrome", "auto"];
+/// Supported `print-color-mode` / `output-mode` keywords (matches live MB5150 + macOS CUPS).
+pub const SUPPORTED_COLOR_MODES: &[&str] = &[
+    "color",
+    "monochrome",
+    "auto",
+    "auto-monochrome",
+    "process-monochrome",
+];
+
+/// Job Creation attributes advertised via `job-creation-attributes-supported` (required by macOS PrintCore
+/// to unlock Double-Sided, Media, Color Mode, and Quality controls in the Print dialog).
+pub const JOB_CREATION_ATTRIBUTES_SUPPORTED: &[&str] = &[
+    "copies",
+    "finishings",
+    "sides",
+    "orientation-requested",
+    "media",
+    "print-quality",
+    "printer-resolution",
+    "output-bin",
+    "media-col",
+    "print-color-mode",
+    "output-mode",
+    "print-scaling",
+    "ipp-attribute-fidelity",
+    "job-name",
+];
 
 /// Supported `print-quality` enums (`3`=draft, `4`=normal, `5`=high).
 pub const SUPPORTED_QUALITIES: &[i32] = &[3, 4, 5];
@@ -232,6 +258,8 @@ impl IppPrinterEngine {
             op::GET_JOB_ATTRIBUTES => self.handle_get_job_attributes(req, maj, min),
             op::GET_JOBS => self.handle_get_jobs(req, maj, min),
             op::CANCEL_JOB => self.handle_cancel_job(req, maj, min),
+            op::CLOSE_JOB => self.handle_close_job(req, maj, min),
+            op::IDENTIFY_PRINTER => IppResponse::new(maj, min, status::OK, req.request_id, None),
             other => IppResponse::new(
                 maj,
                 min,
@@ -253,6 +281,7 @@ impl IppPrinterEngine {
             || requested
                 .iter()
                 .any(|&k| k == "all" || k == "printer-description" || k == "job-template");
+        let include_media_col_db = requested.contains(&"media-col-database");
 
         let runtime = self.runtime_state();
         let queued_jobs = self
@@ -261,10 +290,14 @@ impl IppPrinterEngine {
             .map(|s| s.jobs.values().filter(|j| !j.state.is_terminal()).count() as i32)
             .unwrap_or(0);
 
-        let all_attrs = self.build_printer_attributes(&runtime, queued_jobs);
+        let all_attrs = self.build_printer_attributes(&runtime, queued_jobs, include_media_col_db);
         let mut printer_group = IppAttributeGroup::new(tag::PRINTER_ATTRIBUTES);
         for attr in all_attrs {
-            if include_all || requested.iter().any(|&r| r == attr.name) {
+            if attr.name == "media-col-database" {
+                if include_media_col_db {
+                    printer_group.push(attr);
+                }
+            } else if include_all || requested.iter().any(|&r| r == attr.name) {
                 printer_group.push(attr);
             }
         }
@@ -278,8 +311,9 @@ impl IppPrinterEngine {
         &self,
         rt: &PrinterRuntimeState,
         queued_jobs: i32,
+        include_media_col_db: bool,
     ) -> Vec<IppAttribute> {
-        let mut attrs = Vec::with_capacity(48);
+        let mut attrs = Vec::with_capacity(80);
 
         attrs.push(IppAttribute::new(
             "printer-uri-supported",
@@ -295,6 +329,10 @@ impl IppPrinterEngine {
         ));
         attrs.push(IppAttribute::new(
             "printer-name",
+            IppValue::Name(self.config.name.clone()),
+        ));
+        attrs.push(IppAttribute::new(
+            "printer-dns-sd-name",
             IppValue::Name(self.config.name.clone()),
         ));
         attrs.push(IppAttribute::new(
@@ -363,7 +401,54 @@ impl IppPrinterEngine {
                 IppValue::Enum(op::GET_JOB_ATTRIBUTES as i32),
                 IppValue::Enum(op::GET_JOBS as i32),
                 IppValue::Enum(op::GET_PRINTER_ATTRIBUTES as i32),
+                IppValue::Enum(op::CLOSE_JOB as i32),
+                IppValue::Enum(op::IDENTIFY_PRINTER as i32),
             ],
+        ));
+        attrs.push(IppAttribute::multi(
+            "job-creation-attributes-supported",
+            JOB_CREATION_ATTRIBUTES_SUPPORTED
+                .iter()
+                .map(|k| IppValue::Keyword((*k).to_string()))
+                .collect(),
+        ));
+        attrs.push(IppAttribute::new(
+            "multiple-document-jobs-supported",
+            IppValue::Boolean(false),
+        ));
+        attrs.push(IppAttribute::multi(
+            "which-jobs-supported",
+            vec![
+                IppValue::Keyword("completed".to_string()),
+                IppValue::Keyword("not-completed".to_string()),
+                IppValue::Keyword("all".to_string()),
+            ],
+        ));
+        attrs.push(IppAttribute::new(
+            "printer-get-attributes-supported",
+            IppValue::Keyword("document-format".to_string()),
+        ));
+        attrs.push(IppAttribute::new(
+            "ipp-features-supported",
+            IppValue::Keyword("ipp-everywhere".to_string()),
+        ));
+        attrs.push(IppAttribute::multi(
+            "printer-kind",
+            vec![
+                IppValue::Keyword("document".to_string()),
+                IppValue::Keyword("envelope".to_string()),
+                IppValue::Keyword("label".to_string()),
+                IppValue::Keyword("photo".to_string()),
+            ],
+        ));
+        attrs.push(IppAttribute::new("pages-per-minute", IppValue::Integer(22)));
+        attrs.push(IppAttribute::new(
+            "pages-per-minute-color",
+            IppValue::Integer(13),
+        ));
+        attrs.push(IppAttribute::new(
+            "page-ranges-supported",
+            IppValue::Boolean(false),
         ));
         attrs.push(IppAttribute::new(
             "charset-configured",
@@ -393,6 +478,10 @@ impl IppPrinterEngine {
         // Document formats & PWG Raster / IPP Everywhere capabilities.
         attrs.push(IppAttribute::new(
             "document-format-default",
+            IppValue::MimeMediaType("application/octet-stream".to_string()),
+        ));
+        attrs.push(IppAttribute::new(
+            "document-format-preferred",
             IppValue::MimeMediaType("image/pwg-raster".to_string()),
         ));
         attrs.push(IppAttribute::multi(
@@ -408,7 +497,7 @@ impl IppPrinterEngine {
         ));
         attrs.push(IppAttribute::new(
             "pwg-raster-document-sheet-back",
-            IppValue::Keyword("normal".to_string()),
+            IppValue::Keyword("rotated".to_string()),
         ));
         attrs.push(IppAttribute::multi(
             "pwg-raster-document-type-supported",
@@ -418,7 +507,7 @@ impl IppPrinterEngine {
             ],
         ));
 
-        // Color, resolution, quality, duplex, copies.
+        // Color, resolution, quality, duplex, orientation, finishings, scaling, copies.
         attrs.push(IppAttribute::new("color-supported", IppValue::Boolean(true)));
         attrs.push(IppAttribute::new(
             "print-color-mode-default",
@@ -430,6 +519,61 @@ impl IppPrinterEngine {
                 .iter()
                 .map(|m| IppValue::Keyword((*m).to_string()))
                 .collect(),
+        ));
+        attrs.push(IppAttribute::new(
+            "output-mode-default",
+            IppValue::Keyword("color".to_string()),
+        ));
+        attrs.push(IppAttribute::multi(
+            "output-mode-supported",
+            SUPPORTED_COLOR_MODES
+                .iter()
+                .map(|m| IppValue::Keyword((*m).to_string()))
+                .collect(),
+        ));
+        attrs.push(IppAttribute::new(
+            "orientation-requested-default",
+            IppValue::Enum(3),
+        ));
+        attrs.push(IppAttribute::multi(
+            "orientation-requested-supported",
+            vec![
+                IppValue::Enum(3),
+                IppValue::Enum(4),
+                IppValue::Enum(5),
+                IppValue::Enum(6),
+            ],
+        ));
+        attrs.push(IppAttribute::new(
+            "landscape-orientation-requested-preferred",
+            IppValue::Enum(5),
+        ));
+        attrs.push(IppAttribute::new("finishings-default", IppValue::Enum(3)));
+        attrs.push(IppAttribute::multi(
+            "finishings-supported",
+            vec![IppValue::Enum(3)],
+        ));
+        attrs.push(IppAttribute::new(
+            "output-bin-default",
+            IppValue::Keyword("face-up".to_string()),
+        ));
+        attrs.push(IppAttribute::multi(
+            "output-bin-supported",
+            vec![IppValue::Keyword("face-up".to_string())],
+        ));
+        attrs.push(IppAttribute::new(
+            "print-scaling-default",
+            IppValue::Keyword("auto".to_string()),
+        ));
+        attrs.push(IppAttribute::multi(
+            "print-scaling-supported",
+            vec![
+                IppValue::Keyword("none".to_string()),
+                IppValue::Keyword("fill".to_string()),
+                IppValue::Keyword("fit".to_string()),
+                IppValue::Keyword("auto-fit".to_string()),
+                IppValue::Keyword("auto".to_string()),
+            ],
         ));
         attrs.push(IppAttribute::new(
             "printer-resolution-default",
@@ -490,10 +634,68 @@ impl IppPrinterEngine {
                 .map(|m| IppValue::Keyword((*m).to_string()))
                 .collect(),
         ));
+        attrs.push(IppAttribute::multi(
+            "media-source-supported",
+            vec![
+                IppValue::Keyword("auto".to_string()),
+                IppValue::Keyword("main".to_string()),
+            ],
+        ));
+        attrs.push(IppAttribute::multi(
+            "media-col-supported",
+            vec![
+                IppValue::Keyword("media-bottom-margin".to_string()),
+                IppValue::Keyword("media-left-margin".to_string()),
+                IppValue::Keyword("media-right-margin".to_string()),
+                IppValue::Keyword("media-size".to_string()),
+                IppValue::Keyword("media-source".to_string()),
+                IppValue::Keyword("media-top-margin".to_string()),
+                IppValue::Keyword("media-type".to_string()),
+            ],
+        ));
+        attrs.push(IppAttribute::multi(
+            "media-size-supported",
+            SUPPORTED_MEDIA
+                .iter()
+                .map(|m| {
+                    let (x, y) = media_dimensions_hundredths_mm(m);
+                    IppValue::Collection(vec![
+                        IppAttribute::new("x-dimension", IppValue::Integer(x)),
+                        IppAttribute::new("y-dimension", IppValue::Integer(y)),
+                    ])
+                })
+                .collect(),
+        ));
         let (x_dim, y_dim) = media_dimensions_hundredths_mm(&rt.media_ready);
-        let ready_col = build_media_col(x_dim, y_dim, &rt.media_type_ready);
+        let ready_col = build_media_col(x_dim, y_dim, &rt.media_type_ready, "main");
         attrs.push(IppAttribute::new("media-col-default", ready_col.clone()));
         attrs.push(IppAttribute::new("media-col-ready", ready_col));
+        if include_media_col_db {
+            attrs.push(IppAttribute::multi(
+                "media-col-database",
+                build_media_col_database(),
+            ));
+        }
+        attrs.push(IppAttribute::multi(
+            "printer-input-tray",
+            vec![
+                IppValue::OctetString(
+                    b"type=other;mediafeed=-2;mediaxfeed=-2;maxcapacity=-2;level=-2;status=5;name=auto;"
+                        .to_vec(),
+                ),
+                IppValue::OctetString(
+                    b"type=sheetFeedAutoRemovableTray;mediafeed=-2;mediaxfeed=-2;maxcapacity=-2;level=-2;status=5;name=main;"
+                        .to_vec(),
+                ),
+            ],
+        ));
+        attrs.push(IppAttribute::new(
+            "printer-output-tray",
+            IppValue::OctetString(
+                b"type=unRemovableBin;maxcapacity=-2;remaining=-2;status=5;name=face-up;stackingorder=lastToFirst;pagedelivery=faceUp;"
+                    .to_vec(),
+            ),
+        ));
         attrs.push(IppAttribute::new(
             "media-left-margin-supported",
             IppValue::Integer(340),
@@ -562,7 +764,24 @@ impl IppPrinterEngine {
 
     fn handle_validate_job(&self, req: &IppRequest, maj: u8, min: u8) -> IppResponse {
         match self.parse_and_validate_ticket(req) {
-            Ok(_) => IppResponse::new(maj, min, status::OK, req.request_id, None),
+            Ok((_, ignored)) if ignored.is_empty() => {
+                IppResponse::new(maj, min, status::OK, req.request_id, None)
+            }
+            Ok((_, ignored)) => {
+                let mut resp = IppResponse::new(
+                    maj,
+                    min,
+                    status::OK_IGNORED_OR_SUBSTITUTED,
+                    req.request_id,
+                    None,
+                );
+                let mut ug = IppAttributeGroup::new(tag::UNSUPPORTED_ATTRIBUTES);
+                for a in ignored {
+                    ug.push(a);
+                }
+                resp.groups.push(ug);
+                resp
+            }
             Err((code, msg, unsupported)) => {
                 let mut resp = IppResponse::new(maj, min, code, req.request_id, Some(&msg));
                 if !unsupported.is_empty() {
@@ -587,8 +806,8 @@ impl IppPrinterEngine {
                 Some("printer is not currently accepting jobs"),
             );
         }
-        let ticket = match self.parse_and_validate_ticket(req) {
-            Ok(t) => t,
+        let (ticket, ignored) = match self.parse_and_validate_ticket(req) {
+            Ok(res) => res,
             Err((code, msg, unsupported)) => {
                 let mut resp = IppResponse::new(maj, min, code, req.request_id, Some(&msg));
                 if !unsupported.is_empty() {
@@ -615,7 +834,19 @@ impl IppPrinterEngine {
             }
         };
 
-        let mut resp = IppResponse::new(maj, min, status::OK, req.request_id, None);
+        let code = if ignored.is_empty() {
+            status::OK
+        } else {
+            status::OK_IGNORED_OR_SUBSTITUTED
+        };
+        let mut resp = IppResponse::new(maj, min, code, req.request_id, None);
+        if !ignored.is_empty() {
+            let mut ug = IppAttributeGroup::new(tag::UNSUPPORTED_ATTRIBUTES);
+            for a in ignored {
+                ug.push(a);
+            }
+            resp.groups.push(ug);
+        }
         resp.groups.push(job_summary_group(&record));
         resp
     }
@@ -730,8 +961,8 @@ impl IppPrinterEngine {
                 Some("printer is not currently accepting jobs"),
             );
         }
-        let ticket = match self.parse_and_validate_ticket(req) {
-            Ok(t) => t,
+        let (ticket, ignored) = match self.parse_and_validate_ticket(req) {
+            Ok(res) => res,
             Err((code, msg, unsupported)) => {
                 let mut resp = IppResponse::new(maj, min, code, req.request_id, Some(&msg));
                 if !unsupported.is_empty() {
@@ -769,7 +1000,19 @@ impl IppPrinterEngine {
             document_data: req.document_data.clone(),
         });
 
-        let mut resp = IppResponse::new(maj, min, status::OK, req.request_id, None);
+        let code = if ignored.is_empty() {
+            status::OK
+        } else {
+            status::OK_IGNORED_OR_SUBSTITUTED
+        };
+        let mut resp = IppResponse::new(maj, min, code, req.request_id, None);
+        if !ignored.is_empty() {
+            let mut ug = IppAttributeGroup::new(tag::UNSUPPORTED_ATTRIBUTES);
+            for a in ignored {
+                ug.push(a);
+            }
+            resp.groups.push(ug);
+        }
         resp.groups.push(job_summary_group(&record));
         resp
     }
@@ -851,6 +1094,63 @@ impl IppPrinterEngine {
             Ok(_) => IppResponse::new(maj, min, status::OK, req.request_id, None),
             Err((code, msg)) => IppResponse::new(maj, min, code, req.request_id, Some(&msg)),
         }
+    }
+
+    fn handle_close_job(&self, req: &IppRequest, maj: u8, min: u8) -> IppResponse {
+        let Some(job_id) = extract_job_id(req) else {
+            return IppResponse::new(
+                maj,
+                min,
+                status::CLIENT_BAD_REQUEST,
+                req.request_id,
+                Some("Close-Job requires job-id or job-uri"),
+            );
+        };
+        let dispatch_req = {
+            let Ok(mut store) = self.store.lock() else {
+                return IppResponse::new(
+                    maj,
+                    min,
+                    status::SERVER_INTERNAL_ERROR,
+                    req.request_id,
+                    Some("job store lock poisoned"),
+                );
+            };
+            let Some(is_terminal) = store.jobs.get(&job_id).map(|j| j.state.is_terminal()) else {
+                return IppResponse::new(
+                    maj,
+                    min,
+                    status::CLIENT_NOT_FOUND,
+                    req.request_id,
+                    Some(&format!("job {job_id} not found")),
+                );
+            };
+            if is_terminal {
+                return IppResponse::new(maj, min, status::OK, req.request_id, None);
+            }
+            let data = store.pending_docs.remove(&job_id).unwrap_or_default();
+            let job = store
+                .jobs
+                .get_mut(&job_id)
+                .expect("job existence already checked");
+            if data.is_empty() {
+                let now = self.uptime_seconds();
+                job.state = IppJobState::Completed;
+                job.state_reason = IppJobState::Completed.default_reason().to_string();
+                job.completed_at_uptime = Some(now);
+                return IppResponse::new(maj, min, status::OK, req.request_id, None);
+            }
+            job.document_bytes = data.len();
+            job.state = IppJobState::Processing;
+            job.state_reason = IppJobState::Processing.default_reason().to_string();
+            JobDispatchRequest {
+                job_id,
+                ticket: job.ticket.clone(),
+                document_data: data,
+            }
+        };
+        let _ = self.run_dispatch(dispatch_req);
+        IppResponse::new(maj, min, status::OK, req.request_id, None)
     }
 
     fn insert_job(
@@ -946,10 +1246,11 @@ impl IppPrinterEngine {
         job.clone()
     }
 
+    #[allow(clippy::type_complexity)]
     fn parse_and_validate_ticket(
         &self,
         req: &IppRequest,
-    ) -> Result<JobTicket, (u16, String, Vec<IppAttribute>)> {
+    ) -> Result<(JobTicket, Vec<IppAttribute>), (u16, String, Vec<IppAttribute>)> {
         let op_g = req.operation_attributes();
         let job_g = req.job_attributes();
         let rt = self.runtime_state();
@@ -959,6 +1260,12 @@ impl IppPrinterEngine {
             media_type: rt.media_type_ready,
             ..JobTicket::default()
         };
+
+        // Per RFC 8011 §4.2.1.1, default ipp-attribute-fidelity is false (substitute/ignore
+        // unrecognized optional attributes unless the client explicitly demands fidelity=true).
+        let fidelity = op_g
+            .and_then(|g| g.get_bool("ipp-attribute-fidelity"))
+            .unwrap_or(false);
 
         if let Some(g) = op_g {
             if let Some(name) = g.get_str("job-name") {
@@ -983,10 +1290,11 @@ impl IppPrinterEngine {
         }
 
         let mut unsupported = Vec::new();
+        let mut hardware_conflict = Vec::new();
         if let Some(g) = job_g {
             if let Some(media) = g.get_str("media") {
-                if SUPPORTED_MEDIA.contains(&media) {
-                    ticket.media = media.to_string();
+                if let Some(canonical) = normalize_media_name(media) {
+                    ticket.media = canonical.to_string();
                 } else {
                     unsupported.push(IppAttribute::new(
                         "media",
@@ -996,14 +1304,52 @@ impl IppPrinterEngine {
             }
             if let Some(IppValue::Collection(col)) = g.get("media-col").and_then(IppAttribute::first)
             {
+                // Extract media-size { x-dimension, y-dimension } from media-col when present.
+                if let Some(IppValue::Collection(sz)) = col
+                    .iter()
+                    .find(|a| a.name == "media-size")
+                    .and_then(IppAttribute::first)
+                {
+                    let x = sz
+                        .iter()
+                        .find(|a| a.name == "x-dimension")
+                        .and_then(IppAttribute::first)
+                        .and_then(IppValue::as_i32);
+                    let y = sz
+                        .iter()
+                        .find(|a| a.name == "y-dimension")
+                        .and_then(IppAttribute::first)
+                        .and_then(IppValue::as_i32);
+                    if let (Some(x_dim), Some(y_dim)) = (x, y) {
+                        if let Some(matched) = match_media_by_dimensions(x_dim, y_dim) {
+                            ticket.media = matched.to_string();
+                        }
+                    }
+                }
                 if let Some(mt) = col
                     .iter()
                     .find(|a| a.name == "media-type")
                     .and_then(IppAttribute::first)
                     .and_then(IppValue::as_str)
                 {
-                    if SUPPORTED_MEDIA_TYPES.contains(&mt) {
-                        ticket.media_type = mt.to_string();
+                    let trimmed = mt.trim();
+                    if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("auto") {
+                        if let Some(canonical) = normalize_media_type(trimmed) {
+                            ticket.media_type = canonical.to_string();
+                        } else {
+                            unsupported.push(IppAttribute::new(
+                                "media-type",
+                                IppValue::Keyword(mt.to_string()),
+                            ));
+                        }
+                    }
+                }
+            }
+            if let Some(mt) = g.get_str("media-type") {
+                let trimmed = mt.trim();
+                if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("auto") {
+                    if let Some(canonical) = normalize_media_type(trimmed) {
+                        ticket.media_type = canonical.to_string();
                     } else {
                         unsupported.push(IppAttribute::new(
                             "media-type",
@@ -1012,19 +1358,12 @@ impl IppPrinterEngine {
                     }
                 }
             }
-            if let Some(mt) = g.get_str("media-type") {
-                if SUPPORTED_MEDIA_TYPES.contains(&mt) {
-                    ticket.media_type = mt.to_string();
-                } else {
-                    unsupported.push(IppAttribute::new(
-                        "media-type",
-                        IppValue::Keyword(mt.to_string()),
-                    ));
-                }
-            }
-            if let Some(cm) = g.get_str("print-color-mode") {
-                if SUPPORTED_COLOR_MODES.contains(&cm) {
-                    ticket.color_mode = cm.to_string();
+            if let Some(cm) = g.get_str("print-color-mode").or_else(|| g.get_str("output-mode")) {
+                let lower = cm.trim().to_ascii_lowercase();
+                if let Some(&canonical) = SUPPORTED_COLOR_MODES.iter().find(|&&m| m == lower) {
+                    ticket.color_mode = canonical.to_string();
+                } else if lower == "bi-level" {
+                    ticket.color_mode = "monochrome".to_string();
                 } else {
                     unsupported.push(IppAttribute::new(
                         "print-color-mode",
@@ -1033,8 +1372,9 @@ impl IppPrinterEngine {
                 }
             }
             if let Some(sides) = g.get_str("sides") {
-                if SUPPORTED_SIDES.contains(&sides) {
-                    ticket.sides = sides.to_string();
+                let lower = sides.trim().to_ascii_lowercase();
+                if let Some(&canonical) = SUPPORTED_SIDES.iter().find(|&&s| s == lower) {
+                    ticket.sides = canonical.to_string();
                 } else {
                     unsupported.push(IppAttribute::new(
                         "sides",
@@ -1078,23 +1418,33 @@ impl IppPrinterEngine {
                     "iso_a4_210x297mm" | "na_letter_8.5x11in"
                 );
             if !duplex_ok {
-                unsupported.push(IppAttribute::new(
+                hardware_conflict.push(IppAttribute::new(
                     "sides",
                     IppValue::Keyword(ticket.sides.clone()),
                 ));
             }
         }
 
-        if !unsupported.is_empty() {
+        if !hardware_conflict.is_empty() {
+            hardware_conflict.extend(unsupported);
             return Err((
                 status::CLIENT_ATTRIBUTES_NOT_SUPPORTED,
-                "one or more job attributes are unsupported or conflict with Canon MB5150 limits"
+                "duplex printing is only supported on plain A4 or Letter paper on Canon MB5150"
+                    .to_string(),
+                hardware_conflict,
+            ));
+        }
+
+        if !unsupported.is_empty() && fidelity {
+            return Err((
+                status::CLIENT_ATTRIBUTES_NOT_SUPPORTED,
+                "one or more job attributes are unsupported and ipp-attribute-fidelity=true"
                     .to_string(),
                 unsupported,
             ));
         }
 
-        Ok(ticket)
+        Ok((ticket, unsupported))
     }
 }
 
@@ -1153,7 +1503,7 @@ fn job_full_group(rec: &IppJobRecord) -> IppAttributeGroup {
     g
 }
 
-fn build_media_col(x_dim: i32, y_dim: i32, media_type: &str) -> IppValue {
+fn build_media_col(x_dim: i32, y_dim: i32, media_type: &str, media_source: &str) -> IppValue {
     IppValue::Collection(vec![
         IppAttribute::new(
             "media-size",
@@ -1165,21 +1515,113 @@ fn build_media_col(x_dim: i32, y_dim: i32, media_type: &str) -> IppValue {
         IppAttribute::new("media-bottom-margin", IppValue::Integer(500)),
         IppAttribute::new("media-left-margin", IppValue::Integer(340)),
         IppAttribute::new("media-right-margin", IppValue::Integer(340)),
+        IppAttribute::new("media-source", IppValue::Keyword(media_source.to_string())),
         IppAttribute::new("media-top-margin", IppValue::Integer(300)),
         IppAttribute::new("media-type", IppValue::Keyword(media_type.to_string())),
     ])
 }
 
+fn build_media_col_database() -> Vec<IppValue> {
+    const DB_TYPES: &[&str] = &[
+        "stationery",
+        "photographic-glossy",
+        "photographic-matte",
+        "envelope",
+        "labels",
+    ];
+    let mut entries = Vec::with_capacity(SUPPORTED_MEDIA.len() * DB_TYPES.len());
+    for &media in SUPPORTED_MEDIA {
+        let (x, y) = media_dimensions_hundredths_mm(media);
+        for &mt in DB_TYPES {
+            entries.push(build_media_col(x, y, mt, "main"));
+        }
+    }
+    entries
+}
+
 fn media_dimensions_hundredths_mm(pwg_media: &str) -> (i32, i32) {
     match pwg_media {
+        "iso_a4_210x297mm" => (21000, 29700),
         "na_letter_8.5x11in" => (21590, 27940),
         "na_legal_8.5x14in" => (21590, 35560),
         "iso_a5_148x210mm" => (14800, 21000),
         "iso_a6_105x148mm" => (10500, 14800),
         "jis_b5_182x257mm" => (18200, 25700),
+        "na_executive_7.25x10.5in" => (18415, 26670),
         "na_index-4x6_4x6in" => (10160, 15240),
         "na_5x7_5x7in" => (12700, 17780),
-        _ => (21000, 29700), // ISO A4 default
+        "na_govt-letter_8x10in" => (20320, 25400),
+        "oe_photo-l_3.5x5in" => (8890, 12700),
+        "na_index-5x8_5x8in" => (12700, 20320),
+        "jpn_hagaki_100x148mm" => (10000, 14800),
+        "na_number-10_4.125x9.5in" => (10477, 24130),
+        "iso_dl_110x220mm" => (11000, 22000),
+        _ => (21000, 29700),
+    }
+}
+
+fn match_media_by_dimensions(x_dim: i32, y_dim: i32) -> Option<&'static str> {
+    let mut best: Option<(&'static str, i32)> = None;
+    for &media in SUPPORTED_MEDIA {
+        let (mx, my) = media_dimensions_hundredths_mm(media);
+        let diff = (mx - x_dim).abs() + (my - y_dim).abs();
+        if diff <= 300 && best.is_none_or(|(_, d)| diff < d) {
+            best = Some((media, diff));
+        }
+    }
+    best.map(|(m, _)| m)
+}
+
+fn normalize_media_name(raw: &str) -> Option<&'static str> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if let Some(&m) = SUPPORTED_MEDIA.iter().find(|&&m| m == lower) {
+        return Some(m);
+    }
+    match lower.as_str() {
+        "a4" => Some("iso_a4_210x297mm"),
+        "letter" => Some("na_letter_8.5x11in"),
+        "legal" => Some("na_legal_8.5x14in"),
+        "a5" => Some("iso_a5_148x210mm"),
+        "a6" => Some("iso_a6_105x148mm"),
+        "b5" => Some("jis_b5_182x257mm"),
+        "executive" => Some("na_executive_7.25x10.5in"),
+        "4x6" => Some("na_index-4x6_4x6in"),
+        "5x7" => Some("na_5x7_5x7in"),
+        "8x10" | "custom_canon_203x254mm" => Some("na_govt-letter_8x10in"),
+        "3.5x5" | "custom_canon_89x127mm" => Some("oe_photo-l_3.5x5in"),
+        "5x8" | "custom_canon_127x178mm" => Some("na_index-5x8_5x8in"),
+        "postcard" | "hagaki" => Some("jpn_hagaki_100x148mm"),
+        "env10" => Some("na_number-10_4.125x9.5in"),
+        "envdl" => Some("iso_dl_110x220mm"),
+        _ => None,
+    }
+}
+
+fn normalize_media_type(raw: &str) -> Option<&'static str> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if let Some(&mt) = SUPPORTED_MEDIA_TYPES.iter().find(|&&m| m == lower) {
+        return Some(mt);
+    }
+    // Strip hyphens/underscores/spaces so macOS PPD CamelCase tokens like `Stationery`,
+    // `PhotographicGlossy`, and `CustomMediaTypeCanon3` match cleanly.
+    let compact: String = lower
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    for &mt in SUPPORTED_MEDIA_TYPES {
+        let mt_compact: String = mt.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+        if mt_compact == compact {
+            return Some(mt);
+        }
+    }
+    match compact.as_str() {
+        "plain" | "plainpaper" | "stationerylightweight" => Some("stationery"),
+        "photo" | "photopaper" => Some("photographic"),
+        "glossy" | "glossypaper" => Some("photographic-glossy"),
+        "semigloss" | "photographicsemiglossy" => Some("photographic-semi-gloss"),
+        "matte" | "mattephoto" => Some("photographic-matte"),
+        "label" => Some("labels"),
+        _ => None,
     }
 }
 
@@ -1395,5 +1837,124 @@ mod tests {
             .unwrap();
         let canceled = engine.cancel_job_by_id(jid).unwrap();
         assert_eq!(canceled.state, IppJobState::Canceled);
+    }
+
+    #[test]
+    fn should_accept_macos_cups_attributes_and_advertise_duplex_creation_capabilities() {
+        let disp = Arc::new(RecordingDispatcher {
+            calls: AtomicUsize::new(0),
+            fail: false,
+        });
+        let engine = IppPrinterEngine::new(PrinterConfig::default_mb5150("127.0.0.1", 6310), disp);
+
+        // 1. Get-Printer-Attributes with `all,media-col-database` (matches `lpadmin -m everywhere`).
+        let mut op_gpa = base_op_group();
+        op_gpa.push(IppAttribute::multi(
+            "requested-attributes",
+            vec![
+                IppValue::Keyword("all".to_string()),
+                IppValue::Keyword("media-col-database".to_string()),
+            ],
+        ));
+        let gpa_resp = engine.handle_request(&IppRequest {
+            version_major: 2,
+            version_minor: 0,
+            operation_id: op::GET_PRINTER_ATTRIBUTES,
+            request_id: 20,
+            groups: vec![op_gpa],
+            document_data: vec![],
+        });
+        assert_eq!(gpa_resp.status_code, status::OK);
+        let pg = gpa_resp.groups_by_tag(tag::PRINTER_ATTRIBUTES)[0];
+        assert_eq!(pg.get_str("pwg-raster-document-sheet-back"), Some("rotated"));
+        let jca: Vec<&str> = pg
+            .get("job-creation-attributes-supported")
+            .unwrap()
+            .values
+            .iter()
+            .filter_map(IppValue::as_str)
+            .collect();
+        assert!(jca.contains(&"sides"));
+        assert!(jca.contains(&"media-col"));
+        assert!(jca.contains(&"print-color-mode"));
+        assert!(!pg.get("media-col-database").unwrap().values.is_empty());
+
+        // 2. macOS CUPS Validate-Job with `auto-monochrome`, capitalized `Stationery`,
+        //    `media-col` carrying Letter dimensions, and `two-sided-long-edge`.
+        let mut op_val = base_op_group();
+        op_val.push(IppAttribute::new(
+            "document-format",
+            IppValue::MimeMediaType("image/pwg-raster".to_string()),
+        ));
+        let mut job_val = IppAttributeGroup::new(tag::JOB_ATTRIBUTES);
+        job_val.push(IppAttribute::new(
+            "print-color-mode",
+            IppValue::Keyword("auto-monochrome".to_string()),
+        ));
+        job_val.push(IppAttribute::new(
+            "sides",
+            IppValue::Keyword("two-sided-long-edge".to_string()),
+        ));
+        job_val.push(IppAttribute::new(
+            "media-col",
+            build_media_col(21590, 27940, "Stationery", "main"),
+        ));
+        let val_resp = engine.handle_request(&IppRequest {
+            version_major: 2,
+            version_minor: 0,
+            operation_id: op::VALIDATE_JOB,
+            request_id: 21,
+            groups: vec![op_val, job_val.clone()],
+            document_data: vec![],
+        });
+        assert_eq!(val_resp.status_code, status::OK);
+
+        // 3. Create-Job stores normalized Letter + stationery + two-sided-long-edge.
+        let create_resp = engine.handle_request(&IppRequest {
+            version_major: 2,
+            version_minor: 0,
+            operation_id: op::CREATE_JOB,
+            request_id: 22,
+            groups: vec![base_op_group(), job_val],
+            document_data: vec![],
+        });
+        assert_eq!(create_resp.status_code, status::OK);
+        let jobs = engine.list_jobs();
+        assert_eq!(jobs[0].ticket.media, "na_letter_8.5x11in");
+        assert_eq!(jobs[0].ticket.media_type, "stationery");
+        assert_eq!(jobs[0].ticket.color_mode, "auto-monochrome");
+        assert_eq!(jobs[0].ticket.sides, "two-sided-long-edge");
+
+        // 4. RFC 8011 fidelity: unknown optional media-type returns 0x0001 when fidelity=false,
+        //    and 0x040B when fidelity=true.
+        let mut bad_mt = IppAttributeGroup::new(tag::JOB_ATTRIBUTES);
+        bad_mt.push(IppAttribute::new(
+            "media-type",
+            IppValue::Keyword("unrecognized-custom-paper".to_string()),
+        ));
+        let lax_resp = engine.handle_request(&IppRequest {
+            version_major: 2,
+            version_minor: 0,
+            operation_id: op::VALIDATE_JOB,
+            request_id: 23,
+            groups: vec![base_op_group(), bad_mt.clone()],
+            document_data: vec![],
+        });
+        assert_eq!(lax_resp.status_code, status::OK_IGNORED_OR_SUBSTITUTED);
+
+        let mut strict_op = base_op_group();
+        strict_op.push(IppAttribute::new(
+            "ipp-attribute-fidelity",
+            IppValue::Boolean(true),
+        ));
+        let strict_resp = engine.handle_request(&IppRequest {
+            version_major: 2,
+            version_minor: 0,
+            operation_id: op::VALIDATE_JOB,
+            request_id: 24,
+            groups: vec![strict_op, bad_mt],
+            document_data: vec![],
+        });
+        assert_eq!(strict_resp.status_code, status::CLIENT_ATTRIBUTES_NOT_SUPPORTED);
     }
 }

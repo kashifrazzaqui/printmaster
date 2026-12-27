@@ -24,8 +24,9 @@ pub const BJNP_PRINT_PORT: u16 = 8611;
 pub const BJNP_SCAN_PORT: u16 = 8612;
 /// Legacy BJNP maximum data chunk size (4 KiB).
 pub const LEGACY_CHUNK_SIZE: usize = 4096;
-/// Maximum accepted BJNPe negotiated chunk size (64 KiB).
-pub const MAX_NEGOTIATED_CHUNK_SIZE: usize = 65536;
+/// Maximum safe BJNPe chunk size used for `0x0121` writes (16 KiB; MB5150 firmware reports
+/// 65536 via `0x0151` but rejects full 65536-byte `0x0121` frames with `bytes_accepted = 0`).
+pub const MAX_NEGOTIATED_CHUNK_SIZE: usize = 16384;
 /// Maximum allowed incoming BJNP response payload (256 KiB safety cap).
 pub const MAX_RESPONSE_PAYLOAD: usize = 256 * 1024;
 /// Delay before retrying a `0x0121` write when printer reports `bytes_accepted == 0` (40 ms).
@@ -646,7 +647,7 @@ impl BjnpClient {
             seq: self.next_seq(),
             stream,
             chunk_size,
-            write_timeout: Duration::from_secs(30),
+            write_timeout: Duration::from_secs(120),
             udp_timeout: self.timeout,
             closed: false,
         })
@@ -940,11 +941,13 @@ impl BjnpSession {
             return Ok(());
         }
         self.closed = true;
-        let _ = self.stream.shutdown(std::net::Shutdown::Both);
+        // Send UDP 0x0111 EndPrintJob before shutting down TCP (matches canonijnetwork sub_100006700).
         let client = BjnpClient::with_port(self.addr, self.port)
             .with_timeout(self.udp_timeout)
             .with_retries(2);
-        client.send_end_job(self.session_id)
+        let res = client.send_end_job(self.session_id);
+        let _ = self.stream.shutdown(std::net::Shutdown::Both);
+        res
     }
 }
 
@@ -959,9 +962,10 @@ impl PrinterSession for BjnpSession {
 
         let mut offset = 0;
         let mut stall_deadline: Option<Instant> = None;
+        let mut active_chunk = self.chunk_size.max(LEGACY_CHUNK_SIZE);
 
         while offset < data.len() {
-            let end = (offset + self.chunk_size).min(data.len());
+            let end = (offset + active_chunk).min(data.len());
             let chunk = &data[offset..end];
             let resp = self.tcp_exchange(BjnpCommand::PrintData, chunk)?;
             if resp.payload.len() < 4 {
@@ -985,7 +989,13 @@ impl PrinterSession for BjnpSession {
             }
 
             if accepted == 0 {
-                let deadline = *stall_deadline.get_or_insert_with(|| Instant::now() + self.write_timeout);
+                // If a large BJNPe chunk was rejected with accepted=0, step down toward 4 KiB
+                // so a partially-occupied printer buffer can still drain without deadlocking.
+                if active_chunk > LEGACY_CHUNK_SIZE {
+                    active_chunk = (active_chunk / 2).max(LEGACY_CHUNK_SIZE);
+                }
+                let deadline =
+                    *stall_deadline.get_or_insert_with(|| Instant::now() + self.write_timeout);
                 let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                     return Err(TransportError::Timeout(
                         "printer backpressure stalled PrintData beyond write timeout".to_string(),

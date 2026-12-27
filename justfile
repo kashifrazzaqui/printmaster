@@ -6,7 +6,7 @@ host := env("PRINTMASTER_HOST", "10.0.0.208")
 port := env("PRINTMASTER_PORT", "6310")
 queue := env("PRINTMASTER_QUEUE", "Canon_MB5150_PrintMaster")
 canon_queue := env("CANON_QUEUE", "Canon_MB5100_series")
-protocol := env("PRINTMASTER_PROTOCOL", "bjraster3")
+protocol := env("PRINTMASTER_PROTOCOL", "pwg")
 plist_path := env("HOME") / "Library/LaunchAgents/com.printmaster.daemon.plist"
 log_dir := env("HOME") / "Library/Logs/PrintMaster"
 
@@ -170,6 +170,7 @@ service-install: install
       '</dict>' \
       '</plist>' > "{{plist_path}}"
     launchctl bootout "gui/$(id -u)/com.printmaster.daemon" 2>/dev/null || true
+    sleep 1
     launchctl bootstrap "gui/$(id -u)" "{{plist_path}}"
     @echo "Started com.printmaster.daemon -> http://127.0.0.1:{{port}}/"
 

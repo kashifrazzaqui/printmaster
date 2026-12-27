@@ -29,7 +29,9 @@ use printmaster_pwg_raster::{
     RasterImage, decode_document, encode_single_page, fit_to_canvas, rotate_180, to_neutral_srgb,
     to_sgray, to_srgb, validate_media_combination,
 };
-use printmaster_transport::{BjnpClient, DeviceId, JobMetadata, PrinterSession};
+use printmaster_transport::{
+    BjnpClient, DeviceId, JobMetadata, PrinterSession, RAW_TCP_PRINT_PORT, RawTcpSession,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::net::Ipv4Addr;
@@ -670,7 +672,8 @@ impl CanonBackend {
         halftone: HalftoneAlgorithm,
         allow_live: bool,
     ) -> Result<JobDispatchResult, String> {
-        let base_pages = decode_incoming_document(&req.ticket.document_format, &req.document_data)?;
+        let (base_pages, incoming_pwg_duplex) =
+            decode_incoming_document(&req.ticket.document_format, &req.document_data)?;
         let copies = req.ticket.copies.clamp(1, 99) as usize;
         let mut pages = Vec::with_capacity(base_pages.len() * copies);
         for _ in 0..copies {
@@ -678,7 +681,10 @@ impl CanonBackend {
         }
         let page_count = pages.len() as u32;
         let paper_size = PaperSize::from_name(&req.ticket.media).map_err(|e| e.to_string())?;
-        let mono = req.ticket.color_mode.eq_ignore_ascii_case("monochrome");
+        let mono = matches!(
+            req.ticket.color_mode.to_ascii_lowercase().as_str(),
+            "monochrome" | "auto-monochrome" | "process-monochrome" | "bi-level"
+        );
         let meta = IvecJobMetadata {
             job_name: req.ticket.job_name.clone(),
             user_name: req.ticket.user_name.clone(),
@@ -731,9 +737,15 @@ impl CanonBackend {
                 let (canvas_w, canvas_h) =
                     validate_media_combination(paper_size, media_type, duplex.is_enabled())
                         .map_err(|e| e.to_string())?;
+                // When CUPS already formatted incoming PWG Raster with `*cupsBackSide: Rotated`,
+                // back-side pages are already rotated 180 deg; avoid double-rotating them.
                 let rotation = match duplex {
-                    DuplexMode::LongEdge => DuplexRotationPolicy::CanonIvecOddPages180,
-                    DuplexMode::Off | DuplexMode::ShortEdge => DuplexRotationPolicy::None,
+                    DuplexMode::LongEdge if !incoming_pwg_duplex => {
+                        DuplexRotationPolicy::CanonIvecOddPages180
+                    }
+                    DuplexMode::Off | DuplexMode::ShortEdge | DuplexMode::LongEdge => {
+                        DuplexRotationPolicy::None
+                    }
                 };
                 let quality_pwg = match req.ticket.print_quality {
                     3 => PwgPrintQuality::Draft,
@@ -804,23 +816,43 @@ impl CanonBackend {
         }
     }
 
+    /// Open a live LAN print session: prefers Raw TCP port 9100 (verified live on MB5150
+    /// without BJNP 64 KiB chunk deadlocks), falling back cleanly to BJNP if 9100 is unavailable.
+    fn open_print_session(
+        &self,
+        ip: Ipv4Addr,
+        meta: &IvecJobMetadata,
+    ) -> Result<(Box<dyn PrinterSession>, bool), String> {
+        let client =
+            BjnpClient::with_port(ip, self.config.bjnp_port).with_timeout(self.config.timeout);
+        let is_sleeping = client
+            .get_device_id()
+            .map(|d| d.is_sleeping())
+            .unwrap_or(false);
+
+        if let Ok(raw) = RawTcpSession::connect(ip, RAW_TCP_PRINT_PORT, self.config.timeout) {
+            return Ok((Box::new(raw), is_sleeping));
+        }
+
+        let job_meta = JobMetadata {
+            host: meta.computer_name.clone(),
+            user: meta.user_name.clone(),
+            title: meta.job_name.clone(),
+        };
+        let session = client
+            .open_session(&job_meta, Duration::from_secs(20))
+            .map_err(|e| e.to_string())?;
+        Ok((Box::new(session), is_sleeping))
+    }
+
     fn send_bjraster3_live(
         &self,
         ip: Ipv4Addr,
         meta: &IvecJobMetadata,
         bj_bytes: &[u8],
     ) -> Result<(), String> {
-        let client = BjnpClient::with_port(ip, self.config.bjnp_port).with_timeout(self.config.timeout);
-        let dev_id = client.get_device_id().map_err(|e| e.to_string())?;
-        let job_meta = JobMetadata {
-            host: meta.computer_name.clone(),
-            user: meta.user_name.clone(),
-            title: meta.job_name.clone(),
-        };
-        let mut session = client
-            .open_session(&job_meta, Duration::from_secs(20))
-            .map_err(|e| e.to_string())?;
-        if dev_id.is_sleeping() {
+        let (mut session, is_sleeping) = self.open_print_session(ip, meta)?;
+        if is_sleeping {
             session
                 .write_data(build_power_on("ModeA").as_bytes())
                 .map_err(|e| e.to_string())?;
@@ -842,11 +874,17 @@ impl CanonBackend {
         session
             .write_data(build_mode_shift_enter(&active_job_id).as_bytes())
             .map_err(|e| e.to_string())?;
-        session.write_data(bj_bytes).map_err(|e| e.to_string())?;
+        if let Err(e) = session.write_data(bj_bytes) {
+            // Roll back ModeShift(1) cleanly so the printer is never left stuck in BJRaster3 mode.
+            let _ = session.write_data(&[0x1b, b'(', b'b', 0x01, 0x00, 0x00, 0x1b, b'@']);
+            let _ = session.write_data(build_end_job(&active_job_id).as_bytes());
+            let _ = session.close();
+            return Err(e.to_string());
+        }
         session
             .write_data(build_end_job(&active_job_id).as_bytes())
             .map_err(|e| e.to_string())?;
-        session.close_session().map_err(|e| e.to_string())?;
+        session.close().map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -857,17 +895,8 @@ impl CanonBackend {
         ivec_cfg: &PrintJobConfig,
         pages: &[Vec<u8>],
     ) -> Result<(), String> {
-        let client = BjnpClient::with_port(ip, self.config.bjnp_port).with_timeout(self.config.timeout);
-        let dev_id = client.get_device_id().map_err(|e| e.to_string())?;
-        let job_meta = JobMetadata {
-            host: meta.computer_name.clone(),
-            user: meta.user_name.clone(),
-            title: meta.job_name.clone(),
-        };
-        let mut session = client
-            .open_session(&job_meta, Duration::from_secs(20))
-            .map_err(|e| e.to_string())?;
-        if dev_id.is_sleeping() {
+        let (mut session, is_sleeping) = self.open_print_session(ip, meta)?;
+        if is_sleeping {
             session
                 .write_data(build_power_on("ModeA").as_bytes())
                 .map_err(|e| e.to_string())?;
@@ -904,7 +933,7 @@ impl CanonBackend {
         session
             .write_data(build_end_job(&active_job_id).as_bytes())
             .map_err(|e| e.to_string())?;
-        session.close_session().map_err(|e| e.to_string())?;
+        session.close().map_err(|e| e.to_string())?;
         Ok(())
     }
 }
@@ -932,12 +961,13 @@ impl PrintDispatcher for CanonBackend {
     }
 }
 
-fn decode_incoming_document(format: &str, data: &[u8]) -> Result<Vec<RasterImage>, String> {
+fn decode_incoming_document(format: &str, data: &[u8]) -> Result<(Vec<RasterImage>, bool), String> {
     if data.is_empty() {
         return Err("document payload is empty".to_string());
     }
     if format.eq_ignore_ascii_case("image/pwg-raster") || data.starts_with(b"RaS2") {
         let pages = decode_document(data).map_err(|e| format!("invalid PWG Raster document: {e}"))?;
+        let incoming_duplex = pages.iter().any(|p| p.header.duplex);
         let mut out = Vec::with_capacity(pages.len());
         for p in pages {
             let img = RasterImage::new(
@@ -949,7 +979,7 @@ fn decode_incoming_document(format: &str, data: &[u8]) -> Result<Vec<RasterImage
             .map_err(|e| e.to_string())?;
             out.push(img);
         }
-        return Ok(out);
+        return Ok((out, incoming_duplex));
     }
 
     let dyn_img =
@@ -970,7 +1000,7 @@ fn decode_incoming_document(format: &str, data: &[u8]) -> Result<Vec<RasterImage
     }
     let img = RasterImage::new(w, h, PwgColorSpace::Srgb, rgb).map_err(|e| e.to_string())?;
     let _ = to_sgray; // keep import clean when sgray conversion is needed
-    Ok(vec![img])
+    Ok((vec![img], false))
 }
 
 fn map_printer_status_to_ipp(st: &PrinterStatus) -> PrinterRuntimeState {

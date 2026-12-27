@@ -181,12 +181,17 @@ impl BjMediaType {
             "luster" | "pro-luster" | "custom-media-type-canon-17" | "63" => {
                 Ok(Self::PhotoProLuster)
             }
-            "semi-gloss" | "semigloss" | "custom-media-type-canon-6" | "42" => {
-                Ok(Self::PhotoPlusSemiGloss)
-            }
-            "glossy" | "glossypaper" | "photo" | "photographic" | "custom-media-type-canon-14"
+            "semi-gloss" | "semigloss" | "photographic-semi-gloss" | "custom-media-type-canon-6"
+            | "42" => Ok(Self::PhotoPlusSemiGloss),
+            "glossy"
+            | "glossypaper"
+            | "photo"
+            | "photographic"
+            | "photographic-glossy"
+            | "custom-media-type-canon-14"
             | "68" => Ok(Self::GlossyPhoto),
-            "matte" | "matte-photo" | "custom-media-type-canon-15" | "28" => Ok(Self::MattePhoto),
+            "matte" | "matte-photo" | "photographic-matte" | "custom-media-type-canon-15"
+            | "28" => Ok(Self::MattePhoto),
             "highres" | "high-res" | "custom-media-type-canon-9" | "16" => Ok(Self::HighResPaper),
             "envelope" | "custom-media-type-canon-18" | "8" => Ok(Self::Envelope),
             "ij-hagaki" | "ijpostcard" | "custom-media-type-canon-11" | "27" => {
@@ -197,7 +202,7 @@ impl BjMediaType {
             "ij-hagaki-a" | "70" => Ok(Self::InkJetHagakiA),
             "hagaki-k-a" | "71" => Ok(Self::HagakiKA),
             "hagaki-a" | "72" => Ok(Self::HagakiA),
-            "label" | "custom-media-type-canon-43" | "80" => Ok(Self::Label),
+            "label" | "labels" | "custom-media-type-canon-43" | "80" => Ok(Self::Label),
             _ => Err(BjRasterError::UnknownMedia(s.to_string())),
         }
     }

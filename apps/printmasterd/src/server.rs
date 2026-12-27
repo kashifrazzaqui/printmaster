@@ -78,7 +78,7 @@ pub struct TestPrintRequest {
 }
 
 fn default_proto() -> String {
-    "bjraster3".to_string()
+    "pwg".to_string()
 }
 fn default_paper() -> String {
     "a4".to_string()
@@ -122,9 +122,41 @@ async fn serve_index() -> Html<&'static str> {
 
 async fn handle_ipp(State(state): State<AppState>, body: Bytes) -> Response {
     let engine = Arc::clone(&state.engine);
-    let resp_bytes = tokio::task::spawn_blocking(move || engine.handle_raw(&body))
-        .await
-        .unwrap_or_default();
+    let resp_bytes = tokio::task::spawn_blocking(move || match IppRequest::decode(&body) {
+        Ok(req) => {
+            let op_id = req.operation_id;
+            let doc_len = req.document_data.len();
+            let fmt = req
+                .operation_attributes()
+                .and_then(|g| g.get_str("document-format"))
+                .unwrap_or("-")
+                .to_string();
+            let job_summary = req
+                .job_attributes()
+                .map(|g| {
+                    let media = g.get_str("media").unwrap_or("-");
+                    let mt = g.get_str("media-type").unwrap_or("-");
+                    let cm = g
+                        .get_str("print-color-mode")
+                        .or_else(|| g.get_str("output-mode"))
+                        .unwrap_or("-");
+                    let sides = g.get_str("sides").unwrap_or("-");
+                    format!("media={media} type={mt} color={cm} sides={sides}")
+                })
+                .unwrap_or_default();
+            let resp = engine.handle_request(&req);
+            if op_id != op::GET_PRINTER_ATTRIBUTES && op_id != op::GET_JOBS {
+                eprintln!(
+                    "printmasterd: ipp op=0x{op_id:04x} status=0x{:04x} fmt={fmt} doc={doc_len}B {job_summary}",
+                    resp.status_code
+                );
+            }
+            resp.encode().unwrap_or_default()
+        }
+        Err(_) => engine.handle_raw(&body),
+    })
+    .await
+    .unwrap_or_default();
 
     let mut resp = Response::new(axum::body::Body::from(resp_bytes));
     *resp.status_mut() = StatusCode::OK;
@@ -328,7 +360,9 @@ async fn api_print_test(
             document_data: pwg_doc,
         };
         let ipp_resp = engine.handle_request(&ipp_req);
-        if ipp_resp.status_code != ipp_status::OK {
+        if ipp_resp.status_code != ipp_status::OK
+            && ipp_resp.status_code != ipp_status::OK_IGNORED_OR_SUBSTITUTED
+        {
             let msg = ipp_resp
                 .groups_by_tag(tag::OPERATION_ATTRIBUTES)
                 .first()
@@ -645,5 +679,30 @@ mod tests {
         .unwrap();
 
         srv.abort();
+    }
+
+    #[test]
+    fn should_map_every_advertised_ipp_media_and_type_in_both_raster_engines() {
+        use printmaster_bjraster3::BjMediaType;
+        use printmaster_ipp_server::{SUPPORTED_MEDIA, SUPPORTED_MEDIA_TYPES};
+
+        assert!(!SUPPORTED_MEDIA.is_empty());
+        for &m in SUPPORTED_MEDIA {
+            assert!(
+                PaperSize::from_name(m).is_ok(),
+                "PaperSize::from_name failed for advertised IPP media {m:?}"
+            );
+        }
+        assert!(!SUPPORTED_MEDIA_TYPES.is_empty());
+        for &mt in SUPPORTED_MEDIA_TYPES {
+            assert!(
+                MediaType::from_name(mt).is_ok(),
+                "MediaType::from_name failed for advertised IPP media-type {mt:?}"
+            );
+            assert!(
+                BjMediaType::from_name(mt).is_ok(),
+                "BjMediaType::from_name failed for advertised IPP media-type {mt:?}"
+            );
+        }
     }
 }

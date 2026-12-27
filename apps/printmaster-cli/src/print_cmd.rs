@@ -18,7 +18,10 @@ use printmaster_pwg_raster::{
     RasterImage, decode_document, encode_document, encode_single_page, fit_to_canvas,
     render_test_page, rotate_180, to_neutral_srgb, to_sgray, to_srgb, validate_media_combination,
 };
-use printmaster_transport::{BjnpClient, BjnpSession, JobMetadata, PrinterSession};
+use printmaster_transport::bjnp::BJNP_PRINT_PORT;
+use printmaster_transport::{
+    BjnpClient, JobMetadata, PrinterSession, RAW_TCP_PRINT_PORT, RawTcpSession,
+};
 use serde::Serialize;
 use std::fs;
 use std::net::Ipv4Addr;
@@ -880,30 +883,57 @@ pub fn assemble_bj_wire_stream(
     out
 }
 
-/// Shared BJNP session handshake: check Device ID, open session, wake printer if sleeping,
-/// send IVEC `StartJob`, and read any printer-assigned `jobID` from `StartJobResponse`.
-fn open_ivec_bjnp_session(
+/// Shared print session handshake: prefers Raw TCP port 9100 on standard LAN BJNP port
+/// (avoiding BJNP 64 KiB chunk deadlocks), falling back cleanly to BJNP when custom ports
+/// (e.g. local mock tests) are requested or port 9100 is unavailable.
+fn open_ivec_print_session(
     ip: Ipv4Addr,
     port: u16,
     timeout: Duration,
     meta: &IvecJobMetadata,
-) -> Result<(BjnpSession, String)> {
+) -> Result<(Box<dyn PrinterSession>, String)> {
     let client = BjnpClient::with_port(ip, port).with_timeout(timeout);
-    let dev_id = client
-        .get_device_id()
-        .with_context(|| format!("failed to fetch Device ID from {ip}:{port}"))?;
-
-    let job_meta = JobMetadata {
-        host: meta.computer_name.clone(),
-        user: meta.user_name.clone(),
-        title: meta.job_name.clone(),
+    let is_sleeping = if port == BJNP_PRINT_PORT {
+        client
+            .get_device_id()
+            .map(|d| d.is_sleeping())
+            .unwrap_or(false)
+    } else {
+        client
+            .get_device_id()
+            .with_context(|| format!("failed to fetch Device ID from {ip}:{port}"))?
+            .is_sleeping()
     };
 
-    let mut session = client
-        .open_session(&job_meta, Duration::from_secs(20))
-        .with_context(|| format!("failed to open BJNP print session on {ip}:{port}"))?;
+    let mut session: Box<dyn PrinterSession> = if port == BJNP_PRINT_PORT {
+        if let Ok(raw) = RawTcpSession::connect(ip, RAW_TCP_PRINT_PORT, timeout) {
+            Box::new(raw)
+        } else {
+            let job_meta = JobMetadata {
+                host: meta.computer_name.clone(),
+                user: meta.user_name.clone(),
+                title: meta.job_name.clone(),
+            };
+            Box::new(
+                client
+                    .open_session(&job_meta, Duration::from_secs(20))
+                    .with_context(|| format!("failed to open BJNP print session on {ip}:{port}"))?,
+            )
+        }
+    } else {
+        let job_meta = JobMetadata {
+            host: meta.computer_name.clone(),
+            user: meta.user_name.clone(),
+            title: meta.job_name.clone(),
+        };
+        Box::new(
+            client
+                .open_session(&job_meta, Duration::from_secs(20))
+                .with_context(|| format!("failed to open BJNP print session on {ip}:{port}"))?,
+        )
+    };
 
-    if dev_id.is_sleeping() {
+    if is_sleeping {
         let wake = build_power_on("ModeA");
         session.write_data(wake.as_bytes())?;
     }
@@ -927,7 +957,7 @@ fn open_ivec_bjnp_session(
     Ok((session, active_job_id))
 }
 
-/// Transmit a prepared IVEC + PWG Raster print job over a BJNP TCP session and return the job ID.
+/// Transmit a prepared IVEC + PWG Raster print job and return the job ID.
 pub fn execute_ivec_print_job(
     ip: Ipv4Addr,
     port: u16,
@@ -935,7 +965,7 @@ pub fn execute_ivec_print_job(
     meta: &IvecJobMetadata,
     job: &PreparedPrintJob,
 ) -> Result<String> {
-    let (mut session, active_job_id) = open_ivec_bjnp_session(ip, port, timeout, meta)?;
+    let (mut session, active_job_id) = open_ivec_print_session(ip, port, timeout, meta)?;
 
     let job_cfg = build_set_job_configuration(&active_job_id, MismatchMode::None, None)?;
     session.write_data(job_cfg.as_bytes())?;
@@ -959,12 +989,12 @@ pub fn execute_ivec_print_job(
 
     let end_xml = build_end_job(&active_job_id);
     session.write_data(end_xml.as_bytes())?;
-    session.close_session()?;
+    session.close()?;
 
     Ok(active_job_id)
 }
 
-/// Transmit a prepared IVEC + `BJRaster3` print job over a BJNP TCP session and return the job ID.
+/// Transmit a prepared IVEC + `BJRaster3` print job and return the job ID.
 pub fn execute_bjraster3_print_job(
     ip: Ipv4Addr,
     port: u16,
@@ -972,15 +1002,20 @@ pub fn execute_bjraster3_print_job(
     meta: &IvecJobMetadata,
     job: &PreparedBjJob,
 ) -> Result<String> {
-    let (mut session, active_job_id) = open_ivec_bjnp_session(ip, port, timeout, meta)?;
+    let (mut session, active_job_id) = open_ivec_print_session(ip, port, timeout, meta)?;
 
     let mode_shift = build_mode_shift_enter(&active_job_id);
     session.write_data(mode_shift.as_bytes())?;
-    session.write_data(&job.encoded.bytes)?;
+    if let Err(e) = session.write_data(&job.encoded.bytes) {
+        let _ = session.write_data(&[0x1b, b'(', b'b', 0x01, 0x00, 0x00, 0x1b, b'@']);
+        let _ = session.write_data(build_end_job(&active_job_id).as_bytes());
+        let _ = session.close();
+        return Err(e.into());
+    }
 
     let end_xml = build_end_job(&active_job_id);
     session.write_data(end_xml.as_bytes())?;
-    session.close_session()?;
+    session.close()?;
 
     Ok(active_job_id)
 }

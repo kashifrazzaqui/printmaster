@@ -184,9 +184,15 @@ impl PaperSize {
             "executive" | "na_executive_7.25x10.5in" => Ok(Self::Executive),
             "4x6" | "photo4x6" | "kg" | "na_index-4x6_4x6in" => Ok(Self::Photo4x6),
             "5x7" | "photo5x7" | "na_5x7_5x7in" => Ok(Self::Photo5x7),
-            "8x10" | "photo8x10" | "custom_canon_203x254mm" => Ok(Self::Photo8x10),
-            "l" | "photol" | "89x127" | "custom_canon_89x127mm" => Ok(Self::PhotoL),
-            "2l" | "photo2l" | "127x178" | "custom_canon_127x178mm" => Ok(Self::Photo2L),
+            "8x10" | "photo8x10" | "custom_canon_203x254mm" | "na_govt-letter_8x10in" => {
+                Ok(Self::Photo8x10)
+            }
+            "l" | "photol" | "89x127" | "custom_canon_89x127mm" | "oe_photo-l_3.5x5in" => {
+                Ok(Self::PhotoL)
+            }
+            "2l" | "photo2l" | "127x178" | "custom_canon_127x178mm" | "na_index-5x8_5x8in" => {
+                Ok(Self::Photo2L)
+            }
             "hagaki" | "postcard" | "jpn_hagaki_100x148mm" => Ok(Self::Hagaki),
             "env10" | "no10" | "com10" | "na_number-10_4.125x9.5in" => Ok(Self::EnvelopeNo10),
             "dl" | "envdl" | "iso_dl_110x220mm" => Ok(Self::EnvelopeDl),
@@ -292,17 +298,21 @@ impl MediaType {
             "glossy-ii" | "glossy2" | "glossygold" | "custom-media-type-canon-3" => {
                 Ok(Self::PhotoPlusGlossyII)
             }
-            "semi-gloss" | "semigloss" | "custom-media-type-canon-6" => {
+            "semi-gloss" | "semigloss" | "photographic-semi-gloss" | "custom-media-type-canon-6" => {
                 Ok(Self::PhotoPlusSemiGloss)
             }
             "highres" | "high-res" | "custom-media-type-canon-9" => Ok(Self::HighResPaper),
             "ij-hagaki" | "ijpostcard" | "custom-media-type-canon-11" => Ok(Self::InkJetHagaki),
             "hagaki" | "postcard" | "custom-media-type-canon-12" => Ok(Self::Hagaki),
-            "glossy" | "glossypaper" | "custom-media-type-canon-14" => Ok(Self::GlossyPhoto),
-            "matte" | "matte-photo" | "custom-media-type-canon-15" => Ok(Self::MattePhoto),
+            "glossy" | "glossypaper" | "photographic-glossy" | "custom-media-type-canon-14" => {
+                Ok(Self::GlossyPhoto)
+            }
+            "matte" | "matte-photo" | "photographic-matte" | "custom-media-type-canon-15" => {
+                Ok(Self::MattePhoto)
+            }
             "luster" | "pro-luster" | "custom-media-type-canon-17" => Ok(Self::PhotoProLuster),
             "envelope" | "custom-media-type-canon-18" => Ok(Self::Envelope),
-            "label" | "custom-media-type-canon-43" => Ok(Self::Label),
+            "label" | "labels" | "custom-media-type-canon-43" => Ok(Self::Label),
             _ => Err(PwgError::UnknownMediaType(s.to_string())),
         }
     }

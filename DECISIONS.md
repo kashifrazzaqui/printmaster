@@ -131,3 +131,17 @@
 **Revisit if:** macOS AirPrint requires TLS/IPPS (`_ipps._tcp`) with a locally trusted certificate or `dns-sd` native daemon registration on systems where UDP 5353 port sharing is restricted.
 
 ---
+
+
+## 2026-12-27 — Raw TCP 9100 Primary Print Transport & IVEC+PWG Default in `printmasterd`
+**Decided by:** Agent  
+**Chosen:**
+1. Add `RawTcpSession` (TCP port `9100`) to `libs/transport` and use it as the primary LAN print stream transport for `printmasterd` and `printmaster print`, falling back to `BjnpSession` (now capped at 16 KiB with adaptive step-down to 4 KiB on `accepted == 0` and 120s write timeout) when port `9100` is unreachable.
+2. Default `printmasterd` and `justfile` to `--protocol pwg` (IVEC + PWG Raster v2), keeping `--protocol bjraster3` selectable.
+
+**Alternatives:** Keep BJNP `8611` as the sole LAN print transport; keep `bjraster3` as default while debugging its remaining page-eject sequence.  
+**Why:** Live hardware diagnostics against the Canon MAXIFY MB5150 (`10.0.0.208`, FW `4.011`) proved that: (a) BJNP `0x0151` advertises `65536` bytes, but `0x0121` permanently returns `bytes_accepted = 0` on 65,536-byte frames and stalls on a 160 KiB receive FIFO; (b) Raw TCP port `9100` accepts the identical IVEC + PWG Raster stream at full speed (370 KiB transferred in 3.37s, cleanly transitioning `DJS=LD -> PR -> EJ -> idle`) and physically printed `graph-paper-big.pdf` on the first run; (c) IVEC + PWG Raster uses the printer's factory pigment color calibration and duplex engine reliably today while `BJRaster3` page-trigger tuning is finalized separately.  
+**Trade-offs:** Raw TCP `9100` is unidirectional (live status/ink telemetry continues out-of-band via BJNP UDP `0x0120` and eSCL HTTP `80`); maintenance/BJL commands still run over BJNP/CHMP.  
+**Revisit if:** Another Canon MAXIFY model disables TCP port `9100` (handled automatically by the BJNP fallback) or `BJRaster3` live hardware page output is verified and benchmarked faster than IVEC+PWG.
+
+---

@@ -56,6 +56,8 @@ pub mod op {
     pub const GET_JOB_ATTRIBUTES: u16 = 0x0009;
     pub const GET_JOBS: u16 = 0x000A;
     pub const GET_PRINTER_ATTRIBUTES: u16 = 0x000B;
+    pub const CLOSE_JOB: u16 = 0x003B;
+    pub const IDENTIFY_PRINTER: u16 = 0x003C;
 }
 
 /// Standard RFC 8011 IPP status codes.

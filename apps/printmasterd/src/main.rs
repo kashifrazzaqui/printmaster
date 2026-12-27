@@ -50,8 +50,8 @@ struct Cli {
     #[arg(long, default_value_t = 3)]
     timeout: u64,
 
-    /// Default wire print protocol for incoming IPP 2.0 jobs (`bjraster3` or `pwg`).
-    #[arg(long, value_enum, default_value_t = CliWireProtocol::Bjraster3)]
+    /// Default wire print protocol for incoming IPP 2.0 jobs (`pwg` or `bjraster3`).
+    #[arg(long, value_enum, default_value_t = CliWireProtocol::Pwg)]
     protocol: CliWireProtocol,
 
     /// Default halftoning algorithm when `--protocol bjraster3` is active.
@@ -130,19 +130,43 @@ async fn main() -> Result<()> {
     let engine = Arc::new(IppPrinterEngine::new(printer_cfg.clone(), backend.clone()));
 
     // Initial read-only live telemetry poll (gracefully degrades if printer is offline/asleep).
-    {
+    let initial_reachable = {
         let b = Arc::clone(&backend);
         let e = Arc::clone(&engine);
         let snap = tokio::task::spawn_blocking(move || b.refresh_telemetry(&e))
             .await
             .context("initial telemetry task failed")?;
         eprintln!(
-            "printmasterd: printer_host={} reachable={} scanner_reachable={} mode={}",
+            "printmasterd: printer_host={} reachable={} scanner_reachable={} protocol={} mode={}",
             snap.printer_host.as_deref().unwrap_or("none"),
             snap.printer_reachable,
             snap.scanner_reachable,
+            backend.config().protocol.as_str(),
             if cli.live { "LIVE" } else { "DRY-RUN" }
         );
+        snap.printer_reachable
+    };
+
+    // Background telemetry refresh task: retries quickly if startup poll missed, then every 60s.
+    {
+        let b = Arc::clone(&backend);
+        let e = Arc::clone(&engine);
+        tokio::spawn(async move {
+            if !initial_reachable {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                let b_r = Arc::clone(&b);
+                let e_r = Arc::clone(&e);
+                let _ = tokio::task::spawn_blocking(move || b_r.refresh_telemetry(&e_r)).await;
+            }
+            let mut interval = tokio::time::interval(Duration::from_secs(60));
+            interval.tick().await; // consume immediate tick
+            loop {
+                interval.tick().await;
+                let b_r = Arc::clone(&b);
+                let e_r = Arc::clone(&e);
+                let _ = tokio::task::spawn_blocking(move || b_r.refresh_telemetry(&e_r)).await;
+            }
+        });
     }
 
     let _mdns = if !cli.no_mdns {
