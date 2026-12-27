@@ -27,25 +27,36 @@ Fast, open-source Rust driver, IPP 2.0 / AirPrint Printer Application, eSCL v2.5
 
 ## Quick Start
 
-All mutating operations (`print`, `maint`, `settings set`, `scan run`, and `printmasterd`) default to **safe dry-run mode** so nothing prints or mutates printer state until you explicitly pass `--execute` (CLI) or `--live` (daemon).
+All mutating CLI commands (`print`, `maint`, `settings set`, `scan run`) and `printmasterd` default to **safe dry-run mode** so nothing prints or mutates printer state until you explicitly pass `--execute` (CLI) or `--live` (daemon).
+
+Shortcut recipes are provided in [justfile](justfile) (run `just` to list all):
 
 ```bash
-# Discover Canon printers on LAN (BJNP) and USB
-cargo run -p printmaster-cli -- discover
+# Install release binaries (`printmaster` & `printmasterd`) into ~/.cargo/bin
+just install
 
-# Read live ink levels, loaded trays, settings, and counters
-cargo run -p printmaster-cli -- --host 10.0.0.208 status
+# Inspect live printer & scanner telemetry
+just discover
+just status
+just scan-status
 
-# Preview a 600 dpi monochrome BJRaster3 test page (add --execute to print)
-cargo run -p printmaster-cli -- --host 10.0.0.208 print --protocol bjraster3 --test-page --mono
+# Run the IPP 2.0 / AirPrint daemon + Web UI (safe dry-run, or `just daemon-live` for live hardware)
+just daemon
+just open-ui
 
-# Inspect scanner status and capabilities over eSCL v2.5
-cargo run -p printmaster-cli -- --host 10.0.0.208 scan status
-cargo run -p printmaster-cli -- --host 10.0.0.208 scan capabilities
+# Register the daemon as a native macOS IPP Everywhere printer (while daemon is running)
+just add-printer
 
-# Start local IPP 2.0 / AirPrint daemon + Web UI (safe dry-run by default; add --live to enable live hardware actions)
-cargo run -p printmasterd -- --printer-host 10.0.0.208 --port 6310
-# Open http://127.0.0.1:6310/ in your browser or add ipp://127.0.0.1:6310/ipp/print in macOS Printers & Scanners
+# Optional: run `printmasterd --live` automatically at macOS login via LaunchAgent
+just service-install
+```
+
+Override defaults inline or via environment variables (`PRINTMASTER_HOST`, `PRINTMASTER_PORT`, `PRINTMASTER_PROTOCOL`):
+
+```bash
+just host=10.0.0.208 test-print-dry
+just host=10.0.0.208 test-print
+just host=10.0.0.208 scan-adf out=contract.pdf dpi=300
 ```
 
 ## Verification
