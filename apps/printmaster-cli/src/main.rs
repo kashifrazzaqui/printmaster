@@ -22,7 +22,7 @@ use printmaster_transport::bjnp::BJNP_PRINT_PORT;
 use printmaster_transport::chmp::CHMP_DEFAULT_PORT;
 use printmaster_transport::{
     ActiveJobInfo, BjnpClient, BjnpeVersion, ChmpClient, DeviceId, DiscoveredPrinter, JobMetadata,
-    PrinterSession, usb,
+    PrinterSession, RAW_TCP_PRINT_PORT, RawTcpSession, usb,
 };
 use serde::Serialize;
 use std::net::{IpAddr, Ipv4Addr, ToSocketAddrs};
@@ -131,7 +131,7 @@ struct SetSettingsArgs {
     #[arg(long)]
     silent_end: Option<String>,
 
-    /// Ink drying wait level (`0`..`5`).
+    /// Ink drying wait level (`1`..`5`; `1` = shortest/fastest, `2` = default, `5` = longest).
     #[arg(long)]
     dry_level: Option<u8>,
 
@@ -1026,22 +1026,30 @@ fn execute_ivec_bjl_job(
     wait_bjl_done: bool,
 ) -> Result<()> {
     let client = BjnpClient::with_port(ip, port).with_timeout(timeout);
-    let dev_id = client.get_device_id()?;
+    let is_sleeping = client
+        .get_device_id()
+        .map(|d| d.is_sleeping())
+        .unwrap_or(false);
     let job_meta = JobMetadata {
         host: meta.computer_name.clone(),
         user: meta.user_name.clone(),
         title: meta.job_name.clone(),
     };
 
-    let mut session = client.open_session(&job_meta, Duration::from_secs(15))?;
-    if dev_id.is_sleeping() {
+    let mut session: Box<dyn PrinterSession> =
+        if let Ok(raw) = RawTcpSession::connect(ip, RAW_TCP_PRINT_PORT, timeout) {
+            Box::new(raw)
+        } else {
+            Box::new(client.open_session(&job_meta, Duration::from_secs(15))?)
+        };
+    if is_sleeping {
         let wake = build_power_on("ModeA");
         session.write_data(wake.as_bytes())?;
     }
 
     if let Some(xml) = direct_xml {
         session.write_data(xml.as_bytes())?;
-        session.close_session()?;
+        session.close()?;
         return Ok(());
     }
 
@@ -1068,11 +1076,11 @@ fn execute_ivec_bjl_job(
     session.write_data(bjl)?;
 
     if wait_bjl_done {
-        // Poll printer status with bounded 60-second ceiling until BJL reports idle/done.
+        // Poll printer status out-of-band via BJNP UDP with bounded 60-second ceiling until BJL finishes.
         let poll_deadline = Instant::now() + Duration::from_secs(60);
         while Instant::now() < poll_deadline {
             std::thread::sleep(Duration::from_millis(500));
-            if let Ok(raw) = session.read_status() {
+            if let Ok(raw) = client.get_status_raw() {
                 if let Ok(st) = parse_status_response(&String::from_utf8_lossy(&raw)) {
                     if st.bscce.as_ref().is_some_and(|b| b.is_bjl_job_done()) {
                         break;
@@ -1084,7 +1092,7 @@ fn execute_ivec_bjl_job(
 
     let end_xml = build_end_job(&active_job_id);
     session.write_data(end_xml.as_bytes())?;
-    session.close_session()?;
+    session.close()?;
     Ok(())
 }
 

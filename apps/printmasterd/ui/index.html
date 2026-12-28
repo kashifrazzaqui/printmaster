@@ -1721,15 +1721,17 @@
           </div>
 
           <div class="setting-row">
-            <div class="setting-label">Ink Dry Wait (0–5)</div>
+            <div>
+              <div class="setting-label">Ink Dry Wait (1–5)</div>
+              <div class="muted-sub" style="margin-top:2px;">Pause between pages for ink drying. 1 is fastest; raise if heavy color smudges.</div>
+            </div>
             <div class="setting-control">
-              <select class="select" id="inkDry" style="width:155px;">
-                <option value="0">0 — Shortest</option>
-                <option value="1">1</option>
-                <option value="2" selected>2 — Standard</option>
-                <option value="3">3</option>
-                <option value="4">4</option>
-                <option value="5">5 — Longest</option>
+              <select class="select" id="inkDry" style="width:205px;">
+                <option value="1">1 — Shortest (Fast)</option>
+                <option value="2" selected>2 — Standard (Default)</option>
+                <option value="3">3 — Medium</option>
+                <option value="4">4 — Long</option>
+                <option value="5">5 — Longest (Heavy Ink)</option>
               </select>
             </div>
           </div>
@@ -2789,29 +2791,44 @@
   document.querySelectorAll('input[name="silentMode"]').forEach(r => r.addEventListener('change', syncSilentTimeInputs));
 
   async function submitSettings(execute) {
-    const silentMode = (document.querySelector('input[name="silentMode"]:checked') || {}).value || 'off';
-    const payload = {
-      silent_mode: silentMode,
-      silent_start: silentMode === 'scheduled' ? inputToHhmm(silentStart.value) : null,
-      silent_end: silentMode === 'scheduled' ? inputToHhmm(silentEnd.value) : null,
-      dry_level: Number(document.getElementById('inkDry').value),
-      paper_gap: document.getElementById('paperGap').value,
-      feeder: document.getElementById('plainFeeder').value,
-      auto_power_on: document.getElementById('autoPowerOn').checked,
-      auto_power_off: document.getElementById('autoPowerOff').value,
-      prevent_double_feed: document.getElementById('preventDouble').checked,
-      prevent_paper_jam: document.getElementById('preventJam').checked,
-      ink_detection: document.getElementById('inkDetect').checked,
-      paper_size_detection: document.getElementById('paperDetect').checked,
-      execute,
-    };
-    const r = await apiJson('/api/settings', { method: 'POST', body: JSON.stringify(payload) });
-    if (r.ok && r.data) {
-      settingsWire.style.display = 'block';
-      settingsWire.textContent = formatFramesText(r.data.frames);
-      showToast(execute ? 'Settings Applied' : 'Settings Preview Ready', `${r.data.settings.length} Canon MSI setting(s) encoded.`);
-    } else {
-      showToast('Settings Rejected', (r.data && r.data.error) || r.statusText, String(r.status), true);
+    const previewBtn = document.getElementById('previewSettingsBtn');
+    const saveBtn = document.getElementById('saveSettingsBtn');
+    previewBtn.disabled = true;
+    saveBtn.disabled = true;
+    try {
+      const silentMode = (document.querySelector('input[name="silentMode"]:checked') || {}).value || 'off';
+      const payload = {
+        silent_mode: silentMode,
+        silent_start: silentMode === 'scheduled' ? inputToHhmm(silentStart.value) : null,
+        silent_end: silentMode === 'scheduled' ? inputToHhmm(silentEnd.value) : null,
+        dry_level: Number(document.getElementById('inkDry').value),
+        paper_gap: document.getElementById('paperGap').value,
+        feeder: document.getElementById('plainFeeder').value,
+        auto_power_on: document.getElementById('autoPowerOn').checked,
+        auto_power_off: document.getElementById('autoPowerOff').value,
+        prevent_double_feed: document.getElementById('preventDouble').checked,
+        prevent_paper_jam: document.getElementById('preventJam').checked,
+        ink_detection: document.getElementById('inkDetect').checked,
+        paper_size_detection: document.getElementById('paperDetect').checked,
+        execute,
+      };
+      const r = await apiJson('/api/settings', { method: 'POST', body: JSON.stringify(payload) });
+      if (r.ok && r.data) {
+        settingsWire.style.display = 'block';
+        settingsWire.textContent = formatFramesText(r.data.frames);
+        showToast(execute ? 'Settings Applied' : 'Settings Preview Ready', `${r.data.settings.length} Canon MSI setting(s) encoded.`);
+        if (execute) {
+          // Allow the MB5150 a moment to flush BJL MSI changes to EEPROM, then refresh live readback.
+          await new Promise(resolve => setTimeout(resolve, 1200));
+          const refreshed = await apiJson('/api/refresh', { method: 'POST' });
+          if (refreshed.ok && refreshed.data) renderState(refreshed.data);
+        }
+      } else {
+        showToast('Settings Rejected', (r.data && r.data.error) || r.statusText, String(r.status), true);
+      }
+    } finally {
+      previewBtn.disabled = false;
+      saveBtn.disabled = false;
     }
   }
   document.getElementById('previewSettingsBtn').addEventListener('click', () => submitSettings(false));

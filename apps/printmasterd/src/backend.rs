@@ -2239,17 +2239,11 @@ impl CanonBackend {
         bjl: Option<&[u8]>,
         direct_xml: Option<&str>,
     ) -> Result<(), String> {
-        let client = BjnpClient::with_port(ip, self.config.bjnp_port).with_timeout(self.config.timeout);
-        let dev_id = client.get_device_id().map_err(|e| e.to_string())?;
-        let job_meta = JobMetadata {
-            host: meta.computer_name.clone(),
-            user: meta.user_name.clone(),
-            title: meta.job_name.clone(),
-        };
-        let mut session = client
-            .open_session(&job_meta, Duration::from_secs(15))
-            .map_err(|e| e.to_string())?;
-        if dev_id.is_sleeping() {
+        // Prefer Raw TCP 9100 (verified live on MB5150 FW 4.011 to commit BJL/MSI settings
+        // in <0.5s, whereas BJNP 8611 close can drop short BJL envelopes before EEPROM flush),
+        // falling back cleanly to BJNP if port 9100 is unavailable.
+        let (mut session, is_sleeping) = self.open_print_session(ip, meta)?;
+        if is_sleeping {
             session
                 .write_data(build_power_on("ModeA").as_bytes())
                 .map_err(|e| e.to_string())?;
@@ -2258,7 +2252,7 @@ impl CanonBackend {
             session
                 .write_data(xml.as_bytes())
                 .map_err(|e| e.to_string())?;
-            session.close_session().map_err(|e| e.to_string())?;
+            session.close().map_err(|e| e.to_string())?;
             return Ok(());
         }
         let bjl_bytes = bjl.ok_or_else(|| "missing BJL payload".to_string())?;
@@ -2283,7 +2277,7 @@ impl CanonBackend {
         session
             .write_data(build_end_job(&active_job_id).as_bytes())
             .map_err(|e| e.to_string())?;
-        session.close_session().map_err(|e| e.to_string())?;
+        session.close().map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -3319,6 +3313,11 @@ fn collect_device_settings(req: &SettingsRequest) -> Result<Vec<DeviceSetting>, 
         (None, None) => {}
     }
     if let Some(dry) = req.dry_level {
+        if !(1..=5).contains(&dry) {
+            return Err(BackendApiError::bad_request(format!(
+                "invalid dry_level {dry} (MB5150 accepts 1..=5; 1 = shortest/fastest, 2 = factory default)"
+            )));
+        }
         out.push(DeviceSetting::DryLevel(dry));
     }
     if let Some(ref gap) = req.paper_gap {
@@ -3895,6 +3894,33 @@ mod tests {
             .unwrap();
         assert_eq!(res2.pages_printed, 7);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn should_reject_unsupported_dry_level_zero_and_accept_1_to_5() {
+        let bad = SettingsRequest {
+            silent_mode: None,
+            silent_start: None,
+            silent_end: None,
+            dry_level: Some(0),
+            paper_gap: None,
+            feeder: None,
+            auto_power_on: None,
+            auto_power_off: None,
+            prevent_double_feed: None,
+            prevent_paper_jam: None,
+            ink_detection: None,
+            paper_size_detection: None,
+            execute: false,
+        };
+        assert_eq!(collect_device_settings(&bad).unwrap_err().status, 400);
+
+        for level in 1..=5 {
+            let mut ok = bad.clone();
+            ok.dry_level = Some(level);
+            let parsed = collect_device_settings(&ok).unwrap();
+            assert_eq!(parsed, vec![DeviceSetting::DryLevel(level)]);
+        }
     }
 
     #[test]
