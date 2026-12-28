@@ -4,8 +4,9 @@ Fast, open-source Rust driver, IPP 2.0 / AirPrint Printer Application, smart eSC
 
 ## Key Features
 
-- **Lossless High-Speed Printing (`pwg` + native `bjraster3`):**
-  - Zero-copy PWG Raster passthrough, native 8-bit `sGray` monochrome streaming (3× smaller than Canon's 24-bit neutral RGB), native baseline `JPEG` IVEC passthrough, multi-core PackBits/scaling, page-by-page pipelined TCP `9100` streaming, and early printer wake-on-`Create-Job`.
+- **High-Speed 600 dpi Printing (`pwg` + `ivec-jpeg` + native `bjraster3`):**
+  - Self-adapting burst-safe TCP `9100` pacing (`TCP_CONNECTION_INFO` on macOS): stays unpaced on lossless links and automatically engages 1-MSS pacing with send-buffer backpressure (`<= 3 MSS`) if a router/NIC drops bursts into legacy no-SACK 100M printer Ethernet ports.
+  - Lossless 1:1 white-margin cropping for full-sheet CUPS pages, zero-copy PWG Raster passthrough, native 8-bit `sGray` monochrome streaming (3× smaller than Canon's 24-bit neutral RGB), smart 600 dpi baseline `JPEG` fast path for image-heavy color pages (lossless PWG preserved for text/line-art, mono, and `Best` quality), automatic trailing blank duplex back-page skipping, page-by-page pipelined streaming, and early printer wake-on-`Create-Job`.
   - Clean-room 600×600 dpi native Canon `BJRaster3` engine with Floyd-Steinberg & 8×8 Bayer halftoning across all 15 MB5150 media types (live page-eject verified on FW `4.011`).
 - **Smart Flatbed & Single-Pass Duplex ADF Scanning:**
   - Hardware `BackgroundReduction` (eliminates show-through on thin double-sided sheets), adaptive blank-page removal, coarse-to-fine projection-profile auto-deskew, contrast cleanup, lossless `/DCTDecode` PDF 1.4 assembly, and **100% offline macOS Apple Vision OCR** (`searchable PDF`).
@@ -46,26 +47,45 @@ Fast, open-source Rust driver, IPP 2.0 / AirPrint Printer Application, smart eSC
 
 ### Install via Homebrew (Apple Silicon & Intel Macs)
 
-Native builds are supported on both **Apple Silicon (`arm64`)** and **Intel (`x86_64`)** Macs (as well as Linux `arm64`/`x86_64`):
+Native builds work on both **Apple Silicon (`arm64`)** and **Intel (`x86_64`)** Macs (as well as Linux `arm64`/`x86_64`):
 
 ```bash
-# Install prebuilt binaries from the Homebrew tap (once a v* release is published)
+# Option 1: Install prebuilt binaries from the Homebrew tap (after a v* release is published)
 brew install kashifrazzaqui/tap/printmaster
 
-# Or build latest main directly from source via this repository's formula
+# Option 2: Install latest main from source right now via this repo's formula
 brew tap kashifrazzaqui/printmaster https://github.com/kashifrazzaqui/printmaster
 brew install --HEAD kashifrazzaqui/printmaster/printmaster
+```
 
-# Start printmasterd in live mode at login (auto-discovers your MB5150 over LAN)
+Then start the background daemon and add the printer in macOS:
+
+```bash
+# 1. Start printmasterd in live mode at login (auto-discovers your MB5150 over LAN)
 brew services start printmaster
 
-# Register PrintMaster in macOS Printers & Scanners (side-by-side with Canon's queue)
+# 2. Register PrintMaster in macOS Printers & Scanners (side-by-side with Canon's queue)
 lpadmin -p Canon_MB5150_PrintMaster -E \
   -v ipp://127.0.0.1:6310/ipp/print -m everywhere \
   -D "Canon MAXIFY MB5150 (PrintMaster)"
+
+# 3. Optional: make PrintMaster your default macOS printer
+lpoptions -d Canon_MB5150_PrintMaster
 ```
 
-Open the Companion Web UI at `http://127.0.0.1:6310/` (includes live ink levels, scanning, hold/preview queue, and the **Ink Dry Wait `1–5`** setting under **Device & Maintenance**).
+- **Companion Web UI:** Open `http://127.0.0.1:6310/` for live ink levels, scanning, hold/preview queue, nozzle guardian, and device settings (including **Ink Dry Wait `1–5`** under **Device & Maintenance**).
+- **Auto-discovery & custom IP:** `printmasterd` automatically discovers your Canon MB5150 over BJNP and re-discovers it if your Mac changes networks or the printer's IP changes. To pin a specific IP, set `PRINTMASTER_HOST=<IP>` or pass `--printer-host <IP>`.
+- **Intel Mac & Vision OCR note:** Printing, scanning, notifications, USB, and `brew services` work natively on Intel Macs. Offline Apple Vision OCR compiles a small cached Swift helper on first OCR scan (`xcode-select --install`); if Xcode Command Line Tools are absent, printing and scanning still work and OCR degrades cleanly.
+- **macOS 15+ Local Network Permission:** Allow `printmasterd` when prompted (or toggle it in **System Settings → Privacy & Security → Local Network**).
+
+#### Publishing a Prebuilt Homebrew Release
+
+Tagging a release triggers [.github/workflows/release.yml](.github/workflows/release.yml), which builds `aarch64-apple-darwin`, `x86_64-apple-darwin`, `aarch64-unknown-linux-gnu`, and `x86_64-unknown-linux-gnu` tarballs, publishes the GitHub Release + `SHA256SUMS.txt`, and updates `kashifrazzaqui/homebrew-tap/Formula/printmaster.rb` automatically when `HOMEBREW_TAP_TOKEN` is configured in this repository's Actions secrets:
+
+```bash
+git tag v0.1.0
+git push origin v0.1.0
+```
 
 ### Build from Source (`just`)
 
@@ -109,6 +129,9 @@ just booklet page1.png page2.png page3.png page4.png
 
 # Keep nozzles clear with a 3 mm CMYK micro-strip on a reusable scrap sheet
 just nozzle-strip
+
+# Adjust persistent Ink Dry Wait on the printer (1 = fastest, 2 = factory default, 5 = longest; also in Web UI -> Device & Maintenance)
+printmaster settings set --dry-level 1 --execute
 
 # Scrape Prometheus / Home Assistant metrics
 just metrics
