@@ -36,8 +36,8 @@ use printmaster_pwg_raster::{
     DuplexRotationPolicy, InkCoverageEstimate, MediaType, NOZZLE_STRIP_SLOTS, PaperSize,
     PwgColorSpace, PwgPageHeader, PwgPrintQuality, RasterImage, aggregate_job_coverage,
     decode_packbits_plane, encode_single_page, estimate_page_ink_coverage, impose_booklet,
-    into_fitted, into_rotated_180, into_sgray, into_srgb, reframe_raw_pwg_page,
-    render_nozzle_micro_strip, split_pwg_pages, validate_media_combination,
+    into_fitted, into_rotated_180, into_sgray, into_srgb, is_packbits_plane_all_white,
+    reframe_raw_pwg_page, render_nozzle_micro_strip, split_pwg_pages, validate_media_combination,
 };
 use printmaster_scan_pipeline::{
     OcrStatus, RawScanPage, ScanPipelineOptions, process_scanned_pages,
@@ -64,6 +64,13 @@ const MAX_HELD_JOBS: usize = 16;
 const MAX_THUMBNAIL_WIDTH_PX: u32 = 320;
 /// Maximum raw JPEG size eligible for direct IVEC `SendData(JPEG)` passthrough (MB5150 advertises 12 MiB).
 const MAX_JPEG_PASSTHROUGH_BYTES: usize = 12 * 1024 * 1024;
+/// Average per-page PackBits size above which color PWG Raster jobs switch to full-resolution
+/// 600 dpi baseline JPEG (`q=90`) to avoid ~9 MB/page lossless wire bloat on screenshot/photo PDFs.
+const PWG_COLOR_JPEG_AVG_THRESHOLD_BYTES: usize = 1_500_000;
+/// Single-page PackBits peak threshold triggering the 600 dpi color JPEG fast path.
+const PWG_COLOR_JPEG_PEAK_THRESHOLD_BYTES: usize = 2_500_000;
+/// Baseline JPEG quality for the 600 dpi color fast path (verified crisp on MB5150 FW 4.011).
+const COLOR_JPEG_FASTPATH_QUALITY: u8 = 90;
 /// Minimum interval between asynchronous early-wake probes triggered by `Create-Job`.
 const EARLY_WAKE_COOLDOWN: Duration = Duration::from_secs(15);
 
@@ -2446,21 +2453,59 @@ impl CanonBackend {
                             DuplexRotationPolicy::None
                         }
                     };
-                    let total_pages = raw_pages.len() * copies;
+                    let use_jpeg_fastpath =
+                        should_use_color_jpeg_fastpath(&raw_pages, mono, req.ticket.print_quality);
+                    let send_format = if use_jpeg_fastpath {
+                        SendDataFormat::Jpeg
+                    } else {
+                        SendDataFormat::PwgRaster
+                    };
+                    // macOS CUPS pads odd-page duplex jobs with a trailing pure-white even page;
+                    // drop it on the final copy so the printer ejects the last sheet immediately
+                    // instead of pulling it back through the duplexer (~11s wasted). Keep it
+                    // between earlier copies when `copies > 1` so the next copy starts on a fresh sheet.
+                    let drop_final_blank_back = duplex.is_enabled()
+                        && raw_pages.len() >= 2
+                        && raw_pages.len() % 2 == 0
+                        && raw_pages.last().is_some_and(|p| {
+                            is_packbits_plane_all_white(
+                                p.packbits_data,
+                                p.header.width,
+                                p.header.height,
+                                p.header.color_space.bytes_per_pixel(),
+                            )
+                        });
+                    let total_pages = raw_pages.len() * copies
+                        - usize::from(drop_final_blank_back && copies > 0);
                     let producer = |tx: mpsc::SyncSender<Result<Vec<u8>, String>>| {
                         let mut pnum = 0u32;
-                        for _ in 0..copies {
-                            for raw in &raw_pages {
+                        for copy_idx in 0..copies {
+                            let is_last_copy = copy_idx + 1 == copies;
+                            let page_limit = if is_last_copy && drop_final_blank_back {
+                                raw_pages.len() - 1
+                            } else {
+                                raw_pages.len()
+                            };
+                            for raw in &raw_pages[..page_limit] {
                                 pnum += 1;
                                 let need_rotate = rotation.should_rotate_page(pnum);
-                                let page_res = encode_raw_pwg_page_fast(
-                                    raw,
-                                    &header,
-                                    canvas_w,
-                                    canvas_h,
-                                    mono,
-                                    need_rotate,
-                                );
+                                let page_res = if use_jpeg_fastpath {
+                                    encode_raw_pwg_page_as_jpeg(
+                                        raw,
+                                        canvas_w,
+                                        canvas_h,
+                                        need_rotate,
+                                    )
+                                } else {
+                                    encode_raw_pwg_page_fast(
+                                        raw,
+                                        &header,
+                                        canvas_w,
+                                        canvas_h,
+                                        mono,
+                                        need_rotate,
+                                    )
+                                };
                                 let is_err = page_res.is_err();
                                 if tx.send(page_res).is_err() || is_err {
                                     return;
@@ -2479,7 +2524,7 @@ impl CanonBackend {
                             is_sleeping,
                             &meta,
                             &ivec_cfg,
-                            SendDataFormat::PwgRaster,
+                            send_format,
                             total_pages,
                             producer,
                         )?
@@ -2489,7 +2534,11 @@ impl CanonBackend {
 
                     return Ok(JobDispatchResult {
                         pages_printed: total_pages as u32,
-                        wire_protocol: WireProtocol::Pwg.as_str().to_string(),
+                        wire_protocol: if use_jpeg_fastpath {
+                            "ivec-jpeg".to_string()
+                        } else {
+                            WireProtocol::Pwg.as_str().to_string()
+                        },
                         wire_bytes: total_bytes,
                         dry_run: !live_send,
                     });
@@ -2799,6 +2848,84 @@ impl PrintDispatcher for CanonBackend {
     }
 }
 
+/// Decide whether an incoming color PWG Raster job should switch to the full-resolution 600 dpi
+/// IVEC `SendData(JPEG)` fast path. Keeps lossless PWG for monochrome, explicit High/Best quality,
+/// and compact text/line-art pages, while cutting bloated screenshot/photo pages by ~4x on the wire.
+fn should_use_color_jpeg_fastpath(
+    raw_pages: &[printmaster_pwg_raster::RawPwgPage<'_>],
+    mono: bool,
+    print_quality: i32,
+) -> bool {
+    if mono || print_quality >= 5 || raw_pages.is_empty() {
+        return false;
+    }
+    let total: usize = raw_pages.iter().map(|p| p.packbits_data.len()).sum();
+    let peak: usize = raw_pages
+        .iter()
+        .map(|p| p.packbits_data.len())
+        .max()
+        .unwrap_or(0);
+    total >= raw_pages
+        .len()
+        .saturating_mul(PWG_COLOR_JPEG_AVG_THRESHOLD_BYTES)
+        || peak >= PWG_COLOR_JPEG_PEAK_THRESHOLD_BYTES
+}
+
+/// Decode a single raw PWG page, fit/white-crop onto the native 600 dpi MB5150 canvas,
+/// apply duplex rotation if required, and encode as a Canon-compatible baseline `SOF0` JPEG.
+fn encode_raw_pwg_page_as_jpeg(
+    raw: &printmaster_pwg_raster::RawPwgPage<'_>,
+    canvas_w: u32,
+    canvas_h: u32,
+    need_rotate: bool,
+) -> Result<Vec<u8>, String> {
+    let (pixels, _) = decode_packbits_plane(
+        raw.packbits_data,
+        raw.header.width,
+        raw.header.height,
+        raw.header.color_space.bytes_per_pixel(),
+    )
+    .map_err(|e| format!("invalid PWG PackBits payload: {e}"))?;
+    let img = RasterImage::new(
+        raw.header.width,
+        raw.header.height,
+        raw.header.color_space,
+        pixels,
+    )
+    .map_err(|e| e.to_string())?;
+    let fitted = into_fitted(img, canvas_w, canvas_h).map_err(|e| e.to_string())?;
+    let rgb = into_srgb(fitted);
+    let oriented = if need_rotate {
+        into_rotated_180(rgb)
+    } else {
+        rgb
+    };
+    encode_rgb_as_baseline_jpeg(&oriented)
+}
+
+fn encode_rgb_as_baseline_jpeg(img: &RasterImage) -> Result<Vec<u8>, String> {
+    debug_assert_eq!(img.color_space, PwgColorSpace::Srgb);
+    for quality in [COLOR_JPEG_FASTPATH_QUALITY, 85, 80, 70] {
+        let mut out = Vec::with_capacity((img.pixels.len() / 24).max(4096));
+        let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality);
+        encoder
+            .encode(
+                &img.pixels,
+                img.width,
+                img.height,
+                image::ExtendedColorType::Rgb8,
+            )
+            .map_err(|e| format!("JPEG encode failed: {e}"))?;
+        if out.len() <= MAX_JPEG_PASSTHROUGH_BYTES && is_baseline_jpeg_passthrough_eligible(&out) {
+            return Ok(out);
+        }
+    }
+    Err(format!(
+        "encoded JPEG exceeds MB5150 {} MiB limit",
+        MAX_JPEG_PASSTHROUGH_BYTES / (1024 * 1024)
+    ))
+}
+
 /// Encode a single zero-copy PWG page: passes PackBits bytes straight through untouched when
 /// geometry, color space, and rotation match; otherwise decodes only that page and runs zero-clone
 /// owned transforms + parallel PackBits.
@@ -2963,6 +3090,7 @@ where
             let page_bytes = page_res?;
             sent += 1;
             let has_next = sent < total_pages;
+            let t_write = Instant::now();
             session
                 .write_data(build_set_page_configuration(&active_job_id, has_next).as_bytes())
                 .map_err(|e| e.to_string())?;
@@ -2972,6 +3100,11 @@ where
             session
                 .write_data(&page_bytes)
                 .map_err(|e| e.to_string())?;
+            let write_ms = t_write.elapsed().as_millis();
+            eprintln!(
+                "printmasterd: streamed page {sent}/{total_pages} fmt={format:?} bytes={} write_ms={write_ms}",
+                page_bytes.len()
+            );
             total_bytes += page_bytes.len();
         }
         if sent != total_pages {
@@ -3631,6 +3764,137 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out, pwg_in);
+    }
+
+    #[test]
+    fn should_select_600dpi_jpeg_fastpath_only_for_bloated_normal_color_pwg() {
+        let hdr = PwgPageHeader::for_mb5150(
+            PaperSize::A6,
+            MediaType::Plain,
+            PwgColorSpace::Srgb,
+            PwgPrintQuality::Normal,
+            false,
+            false,
+        )
+        .unwrap();
+        let small = vec![0u8; 400_000];
+        let huge = vec![0u8; 3_000_000];
+        let small_pages = [printmaster_pwg_raster::RawPwgPage {
+            header: hdr.clone(),
+            packbits_data: &small,
+        }];
+        let huge_pages = [printmaster_pwg_raster::RawPwgPage {
+            header: hdr.clone(),
+            packbits_data: &huge,
+        }];
+
+        // Small text/line-art page stays lossless PWG.
+        assert!(!should_use_color_jpeg_fastpath(&small_pages, false, 4));
+        // Bloated color page at Normal/Draft switches to 600 dpi JPEG.
+        assert!(should_use_color_jpeg_fastpath(&huge_pages, false, 4));
+        assert!(should_use_color_jpeg_fastpath(&huge_pages, false, 3));
+        // Monochrome and explicit Best/High (5) stay lossless PWG.
+        assert!(!should_use_color_jpeg_fastpath(&huge_pages, true, 4));
+        assert!(!should_use_color_jpeg_fastpath(&huge_pages, false, 5));
+
+        // Verify raw PWG -> baseline SOF0 JPEG encoder produces valid Canon-eligible JPEG
+        // and respects 180-degree rotation.
+        let mut pixels = vec![255u8; (hdr.width as usize) * (hdr.height as usize) * 3];
+        // Paint distinct colored stripe along top rows so output is non-trivial.
+        for px in pixels[..(hdr.width as usize) * 16 * 3].chunks_exact_mut(3) {
+            px.copy_from_slice(&[20, 140, 220]);
+        }
+        let pwg_in = encode_single_page(&hdr, &pixels).unwrap();
+        let parsed = split_pwg_pages(&pwg_in).unwrap();
+        let jpeg = encode_raw_pwg_page_as_jpeg(&parsed[0], hdr.width, hdr.height, true).unwrap();
+        assert!(is_baseline_jpeg_passthrough_eligible(&jpeg));
+        assert!(jpeg.len() <= MAX_JPEG_PASSTHROUGH_BYTES);
+        // Decode back and verify exact native dimensions and that 180-degree rotation moved
+        // the blue top stripe to the bottom edge.
+        let decoded = image::load_from_memory(&jpeg).unwrap().to_rgb8();
+        assert_eq!(decoded.dimensions(), (hdr.width, hdr.height));
+        let top_px = decoded.get_pixel(hdr.width / 2, 4);
+        let bot_px = decoded.get_pixel(hdr.width / 2, hdr.height - 5);
+        assert!(top_px[0] > 240 && top_px[1] > 240 && top_px[2] > 240);
+        assert!(bot_px[2] > 180 && bot_px[0] < 60);
+    }
+
+    #[test]
+    fn should_drop_trailing_blank_duplex_back_only_on_final_copy() {
+        let dir = std::env::temp_dir().join(format!(
+            "pm_blank_back_test_{}_{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let backend = CanonBackend::with_data_dir(
+            BackendConfig {
+                printer_ip: None,
+                bjnp_port: 8611,
+                http_port: 80,
+                timeout: Duration::from_secs(2),
+                protocol: WireProtocol::Pwg,
+                halftone: HalftoneAlgorithm::FloydSteinberg,
+                live_mode: false,
+            },
+            dir.clone(),
+        );
+        let hdr = PwgPageHeader::for_mb5150(
+            PaperSize::A4,
+            MediaType::Plain,
+            PwgColorSpace::Sgray,
+            PwgPrintQuality::Normal,
+            true,
+            false,
+        )
+        .unwrap();
+        let mut small_hdr = hdr;
+        small_hdr.width = 16;
+        small_hdr.height = 16;
+        small_hdr.image_box = [0, 0, 16, 16];
+        let marked = vec![0x40u8; 16 * 16];
+        let blank = vec![0xFFu8; 16 * 16];
+        let pwg_doc = printmaster_pwg_raster::encode_document(&[
+            (&small_hdr, marked.as_slice()),
+            (&small_hdr, marked.as_slice()),
+            (&small_hdr, marked.as_slice()),
+            (&small_hdr, blank.as_slice()),
+        ])
+        .unwrap();
+
+        // Single copy: drops trailing blank Page 4 -> 3 printed sides!
+        let res1 = backend
+            .dispatch(JobDispatchRequest {
+                job_id: 10,
+                ticket: JobTicket {
+                    document_format: "image/pwg-raster".to_string(),
+                    color_mode: "monochrome".to_string(),
+                    sides: "two-sided-long-edge".to_string(),
+                    media: "iso_a4_210x297mm".to_string(),
+                    copies: 1,
+                    ..JobTicket::default()
+                },
+                document_data: pwg_doc.clone(),
+            })
+            .unwrap();
+        assert_eq!(res1.pages_printed, 3);
+
+        // Two copies: keeps blank Page 4 between copy 1 and copy 2, drops it on final copy -> 4 + 3 = 7 sides!
+        let res2 = backend
+            .dispatch(JobDispatchRequest {
+                job_id: 11,
+                ticket: JobTicket {
+                    document_format: "image/pwg-raster".to_string(),
+                    color_mode: "monochrome".to_string(),
+                    sides: "two-sided-long-edge".to_string(),
+                    media: "iso_a4_210x297mm".to_string(),
+                    copies: 2,
+                    ..JobTicket::default()
+                },
+                document_data: pwg_doc,
+            })
+            .unwrap();
+        assert_eq!(res2.pages_printed, 7);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

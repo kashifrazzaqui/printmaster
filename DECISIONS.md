@@ -199,3 +199,17 @@ Refusing to stub an unverified write control upholds our strict hardware-verific
 **Revisit if:** Open-source ICC/CMYK profiling for PGI-2500 pigment inks makes `BJRaster3` photo output match or beat factory IVEC+PWG calibration.
 
 ---
+
+## 2026-12-28 — Self-Adapting Burst-Safe TCP Pacing, 1:1 White-Margin Crop, and 600 dpi Color JPEG Fast Path
+**Decided by:** User  
+**Chosen:**
+1. Add self-adapting 1-MSS TCP pacing (`PacingController` backed by macOS `TCP_CONNECTION_INFO`) in `libs/transport/src/raw_tcp.rs`: stays unpaced at full line rate when retransmits are `0` (with a 32 KiB send-buffer ceiling so pre-detection backlog stays tiny), and immediately engages 1-MSS (`<= 1460 B`) pacing (`3.0 ms` initial, adaptive `2.5..5.0 ms`) with `sb <= 3 * MSS` backpressure once a retransmit occurs.
+2. Add lossless 1:1 white-margin cropping (`try_crop_white_margins`) to `fit_to_canvas` / `into_fitted` in `libs/pwg-raster/src/transform.rs` so full-sheet macOS CUPS PWG pages (`4960x7015`) with white hardware margins crop cleanly to `4800x6826`/`4800x6779` without bilinear blurring.
+3. Add a smart 600 dpi IVEC `SendData(JPEG)` (`q=90`, baseline `SOF0`) fast path in `apps/printmasterd/src/backend.rs` for image/screenshot-heavy color PWG jobs (`>= 1.5 MB/page` avg or `>= 2.5 MB` peak, `Normal`/`Draft` quality), reusing the verified PWG duplex rotation policy while keeping lossless PWG for text/line-art, monochrome `sGray`, and explicit `Best`/`High` (`quality == 5`) jobs.
+
+**Alternatives:** (1) Drop resolution to 300 dpi JPEG; (2) Keep pure lossless PWG for all color pages (~75–90s for 3-page duplex with TCP pacing); (3) Unconditionally pace all TCP sockets to 3 ms (would slow down healthy gigabit/USB links).  
+**Why:** Live kernel `TCP_CONNECTION_INFO` profiling and a packet capture on Orbi Satellite-1 (`br-lan`, `10.0.0.167`) proved that 0% of packets drop on Wi-Fi, while 60% of back-to-back 1514 B frames arriving `< 0.40 ms` apart drop between the 2.5G `eth1` port and the Canon MB5150's 100M no-SACK TCP stack, trapping every unpaced driver (Canon official: 3m 46s, AirPrint: 61 KiB/s, PrintMaster PWG: 5m 29s) in a 31% retransmit / 230 ms RTO loop. Live testing confirmed 1-MSS `3.0 ms` `sb <= 4380` pacing cuts loss from 31% to 0.9% (`46 -> 342–478 KiB/s`) and prints full crisp 600 dpi color Page 1 (`2.38 MB` JPEG) in `15.06s` total.  
+**Trade-offs:** Image-heavy color pages at `Normal` quality use visually transparent `q=90` baseline JPEG instead of lossless PackBits (users wanting strict lossless color can select `Best`/`High` quality in the Print dialog). Self-adapting telemetry relies on `TCP_CONNECTION_INFO` on macOS (non-macOS platforms fall back cleanly to unpaced TCP until `TCP_INFO` support is added).  
+**Revisit if:** Linux/Windows builds also encounter 2.5G-to-100M no-SACK printer burst loss (add `TCP_INFO` `getsockopt` on Linux) or Canon firmware adds TCP SACK.
+
+---

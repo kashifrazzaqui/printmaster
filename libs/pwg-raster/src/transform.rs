@@ -102,6 +102,11 @@ pub fn fit_to_canvas(src: &RasterImage, dst_w: u32, dst_h: u32) -> Result<Raster
     if src.width == dst_w && src.height == dst_h {
         return Ok(src.clone());
     }
+    if src.width >= dst_w && src.height >= dst_h {
+        if let Some(cropped) = try_crop_white_margins(src, dst_w, dst_h) {
+            return Ok(cropped);
+        }
+    }
 
     let coef_w = (dst_w as f64) / (src.width as f64);
     let coef_h = (dst_h as f64) / (src.height as f64);
@@ -209,6 +214,81 @@ pub fn fit_to_canvas(src: &RasterImage, dst_w: u32, dst_h: u32) -> Result<Raster
     }
 
     Ok(dst)
+}
+
+/// Losslessly crop `src` down to `(dst_w, dst_h)` at 1:1 native pixel fidelity when every
+/// trimmed border pixel is pure white (`0xFF`). Avoids bilinear blurring and preserves PackBits
+/// runs when macOS CUPS submits a full-sheet page (e.g. `4960x7015`) with white hardware margins
+/// targeting a printable canvas (e.g. `4800x6826` or `4800x6779`).
+fn try_crop_white_margins(src: &RasterImage, dst_w: u32, dst_h: u32) -> Option<RasterImage> {
+    let bpp = src.color_space.bytes_per_pixel();
+    let src_w = src.width as usize;
+    let src_h = src.height as usize;
+    let dst_w_u = dst_w as usize;
+    let dst_h_u = dst_h as usize;
+    let excess_w = src_w.checked_sub(dst_w_u)?;
+    let excess_h = src_h.checked_sub(dst_h_u)?;
+    let src_stride = src.stride();
+
+    let is_row_white = |y: usize| -> bool {
+        let row = &src.pixels[y * src_stride..(y + 1) * src_stride];
+        row.iter().all(|&b| b == 0xFF)
+    };
+
+    let mut white_top = 0usize;
+    while white_top < excess_h && is_row_white(white_top) {
+        white_top += 1;
+    }
+    let mut white_bottom = 0usize;
+    while white_bottom < excess_h && is_row_white(src_h - 1 - white_bottom) {
+        white_bottom += 1;
+    }
+    if white_top + white_bottom < excess_h {
+        return None;
+    }
+    let min_crop_y = excess_h.saturating_sub(white_bottom);
+    let crop_y = (excess_h / 2).clamp(min_crop_y, white_top);
+
+    let mut max_left = excess_w;
+    let mut max_right = excess_w;
+    if excess_w > 0 {
+        for y in crop_y..(crop_y + dst_h_u) {
+            let row = &src.pixels[y * src_stride..(y + 1) * src_stride];
+            if max_left > 0 {
+                if let Some(first_non_white) = row[..max_left * bpp].iter().position(|&b| b != 0xFF)
+                {
+                    max_left = first_non_white / bpp;
+                }
+            }
+            if max_right > 0 {
+                let right_start = (src_w - max_right) * bpp;
+                if let Some(last_non_white) = row[right_start..].iter().rposition(|&b| b != 0xFF) {
+                    let non_white_px_from_right_start = last_non_white / bpp;
+                    max_right = max_right.saturating_sub(non_white_px_from_right_start + 1);
+                }
+            }
+            if max_left + max_right < excess_w {
+                return None;
+            }
+        }
+    }
+    let min_crop_x = excess_w.saturating_sub(max_right);
+    let crop_x = (excess_w / 2).clamp(min_crop_x, max_left);
+
+    let dst_stride = dst_w_u * bpp;
+    let mut pixels = Vec::with_capacity(dst_h_u * dst_stride);
+    let x_byte_start = crop_x * bpp;
+    let x_byte_end = x_byte_start + dst_stride;
+    for y in crop_y..(crop_y + dst_h_u) {
+        let row = &src.pixels[y * src_stride..(y + 1) * src_stride];
+        pixels.extend_from_slice(&row[x_byte_start..x_byte_end]);
+    }
+    Some(RasterImage {
+        width: dst_w,
+        height: dst_h,
+        color_space: src.color_space,
+        pixels,
+    })
 }
 
 /// Owned zero-clone version of [`fit_to_canvas`]: returns `src` untouched when dimensions already match.
@@ -477,5 +557,46 @@ mod tests {
         let gray_rot = into_rotated_180(into_sgray(gray));
         assert_eq!(gray_rot.pixels.as_ptr(), gray_ptr);
         assert_eq!(gray_rot, rotate_180(&to_sgray(&rgb)));
+    }
+
+    #[test]
+    fn should_crop_white_margins_losslessly_at_1to1_without_blurring() {
+        // 10x10 white canvas with a sharp 4x4 black block shifted asymmetrically:
+        // left=2, right=4 (excess_w=4 -> dst_w=6), top=1, bottom=5 (excess_h=4 -> dst_h=6).
+        let mut img = RasterImage::solid_white(10, 10, PwgColorSpace::Srgb).unwrap();
+        for y in 1..5 {
+            for x in 2..6 {
+                let off = (y * 10 + x) * 3;
+                img.pixels[off..off + 3].copy_from_slice(&[12, 34, 56]);
+            }
+        }
+        let fitted = fit_to_canvas(&img, 6, 6).unwrap();
+        assert_eq!((fitted.width, fitted.height), (6, 6));
+        // Every non-white pixel must remain exact [12, 34, 56] (zero bilinear blending!)
+        // and the exact 4x4=16 pixels must all survive unclipped.
+        let mut exact_hits = 0usize;
+        for px in fitted.pixels.chunks_exact(3) {
+            if px == [12, 34, 56] {
+                exact_hits += 1;
+            } else {
+                assert_eq!(px, [255, 255, 255], "unexpected blended pixel {px:?}");
+            }
+        }
+        assert_eq!(exact_hits, 16);
+    }
+
+    #[test]
+    fn should_fall_back_to_bilinear_scaling_when_content_touches_edges() {
+        // 8x8 full-bleed non-white image resized to 4x4 must scale (not clip content).
+        let mut img = RasterImage::solid_white(8, 8, PwgColorSpace::Sgray).unwrap();
+        img.pixels[0] = 0; // top-left corner pixel
+        img.pixels[8 * 8 - 1] = 0; // bottom-right corner pixel
+        let fitted = fit_to_canvas(&img, 4, 4).unwrap();
+        assert_eq!((fitted.width, fitted.height), (4, 4));
+        assert!(fitted.pixels[0] < 255, "top-left corner must survive via scaling");
+        assert!(
+            fitted.pixels[4 * 4 - 1] < 255,
+            "bottom-right corner must survive via scaling"
+        );
     }
 }

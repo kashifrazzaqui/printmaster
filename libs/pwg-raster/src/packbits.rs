@@ -338,6 +338,61 @@ pub fn scan_packbits_plane_len(
     Ok(pos)
 }
 
+/// Return `true` if a validated PWG modified PackBits plane consists exclusively of pure white
+/// (`0xFF`) bytes across all `width * height` pixels, without allocating an uncompressed buffer.
+pub fn is_packbits_plane_all_white(data: &[u8], width: u32, height: u32, bpp: usize) -> bool {
+    if width == 0 || height == 0 || bpp == 0 {
+        return false;
+    }
+    let width_usize = width as usize;
+    let height_usize = height as usize;
+    let mut pos = 0usize;
+    let mut y = 0usize;
+
+    while y < height_usize {
+        if pos >= data.len() {
+            return false;
+        }
+        let repeat = (data[pos] as usize) + 1;
+        pos += 1;
+        if y + repeat > height_usize {
+            return false;
+        }
+        let mut col = 0usize;
+        while col < width_usize {
+            if pos >= data.len() {
+                return false;
+            }
+            let ctrl = data[pos];
+            pos += 1;
+            if ctrl < 128 {
+                let count = (ctrl as usize) + 1;
+                if col + count > width_usize || pos + bpp > data.len() {
+                    return false;
+                }
+                if !data[pos..pos + bpp].iter().all(|&b| b == 0xFF) {
+                    return false;
+                }
+                pos += bpp;
+                col += count;
+            } else {
+                let count = 257 - (ctrl as usize);
+                let byte_len = count * bpp;
+                if col + count > width_usize || pos + byte_len > data.len() {
+                    return false;
+                }
+                if !data[pos..pos + byte_len].iter().all(|&b| b == 0xFF) {
+                    return false;
+                }
+                pos += byte_len;
+                col += count;
+            }
+        }
+        y += repeat;
+    }
+    pos == data.len()
+}
+
 /// Split a PWG Raster v2 document (`RaS2` + 1..N pages) into validated zero-copy page slices
 /// without allocating or decompressing the uncompressed pixel planes.
 pub fn split_pwg_pages(stream: &[u8]) -> Result<Vec<RawPwgPage<'_>>, PwgError> {
@@ -768,5 +823,30 @@ mod tests {
         let mut bad_h = patched_h1.clone();
         bad_h.width = 25;
         assert!(reframe_raw_pwg_page(&bad_h, raw_pages[0].packbits_data).is_err());
+    }
+
+    #[test]
+    fn should_detect_all_white_packbits_plane_without_decompressing() {
+        let w = 64u32;
+        let h = 32u32;
+        let bpp = 3usize;
+        let white = vec![0xFFu8; (w * h) as usize * bpp];
+        let mut enc_white = Vec::new();
+        encode_packbits_plane(&white, w, h, bpp, &mut enc_white).unwrap();
+        assert!(is_packbits_plane_all_white(&enc_white, w, h, bpp));
+
+        let mut marked = white;
+        marked[(15 * w as usize + 31) * bpp + 1] = 0xFE;
+        let mut enc_marked = Vec::new();
+        encode_packbits_plane(&marked, w, h, bpp, &mut enc_marked).unwrap();
+        assert!(!is_packbits_plane_all_white(&enc_marked, w, h, bpp));
+
+        // Truncated PackBits must return false.
+        assert!(!is_packbits_plane_all_white(
+            &enc_white[..enc_white.len() - 1],
+            w,
+            h,
+            bpp
+        ));
     }
 }

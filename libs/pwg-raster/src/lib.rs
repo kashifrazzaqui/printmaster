@@ -27,8 +27,8 @@ pub use media::{
 pub use nozzle_strip::{NOZZLE_STRIP_SLOTS, render_nozzle_micro_strip};
 pub use packbits::{
     PwgPage, RawPwgPage, decode_document, decode_packbits_plane, encode_document,
-    encode_packbits_plane, encode_single_page, reframe_raw_pwg_page, scan_packbits_plane_len,
-    split_pwg_pages,
+    encode_packbits_plane, encode_single_page, is_packbits_plane_all_white, reframe_raw_pwg_page,
+    scan_packbits_plane_len, split_pwg_pages,
 };
 pub use test_page::render_test_page;
 pub use transform::{

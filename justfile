@@ -188,6 +188,7 @@ service-install: install
       '  </array>' \
       '  <key>RunAtLoad</key><true/>' \
       '  <key>KeepAlive</key><true/>' \
+      '  <key>ProcessType</key><string>Interactive</string>' \
       '  <key>StandardOutPath</key><string>{{log_dir}}/stdout.log</string>' \
       '  <key>StandardErrorPath</key><string>{{log_dir}}/stderr.log</string>' \
       '</dict>' \

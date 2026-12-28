@@ -38,6 +38,11 @@ All network and USB operations enforce explicit timeouts and bounded retries; no
   - Streams via `0x0121` honoring `bytes_accepted` partial writes and 40 ms backpressure waits with overall write deadline.
   - `Drop` ensures UDP `0x0111` close is attempted if not explicitly closed.
 
+### Raw TCP Module (`raw_tcp`)
+- `RawTcpSession`: AppSocket / JetDirect TCP port `9100` streaming session (`connect`, `connect_default`, `with_write_timeout`, `is_pacing_active`, `close_session`, `PrinterSession`):
+  - Runs unpaced at full line rate on lossless links, with a bounded send-buffer watermark and explicit write timeouts.
+  - On macOS (`TCP_CONNECTION_INFO`), automatically switches to adaptive 1-MSS (`<= 1460 B`) pacing (`2.5..5.0 ms`) with `sb <= 3 * MSS` backpressure as soon as TCP retransmissions are observed, eliminating 230 ms RTO collapse on legacy no-SACK 100M printer NICs.
+
 ### CHMP Module (`chmp`)
 - `ChmpClient`: targeting `(IpAddr, u16)` (default port `80`, path `/canon/ij/command2/port1`):
   - `exchange(&self, ivec_xml: &[u8]) -> Result<Vec<u8>, TransportError>` (`POST` `application/octet-stream` + `X-CHMP-Version: 1.0.0`, followed by `GET` with chunked transfer decoding, bounded timeout).
