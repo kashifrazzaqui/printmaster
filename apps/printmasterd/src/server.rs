@@ -664,6 +664,7 @@ mod tests {
         let backend = Arc::new(CanonBackend::with_data_dir(
             BackendConfig {
                 printer_ip: None,
+                auto_discover: false,
                 bjnp_port: 8611,
                 http_port: 80,
                 timeout: Duration::from_secs(2),

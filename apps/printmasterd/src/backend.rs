@@ -95,6 +95,7 @@ impl WireProtocol {
 #[derive(Debug, Clone)]
 pub struct BackendConfig {
     pub printer_ip: Option<Ipv4Addr>,
+    pub auto_discover: bool,
     pub bjnp_port: u16,
     pub http_port: u16,
     pub timeout: Duration,
@@ -547,6 +548,7 @@ impl BackendApiError {
 /// Live Canon MAXIFY MB5150 backend shared across IPP 2.0 and Web UI routes.
 pub struct CanonBackend {
     config: BackendConfig,
+    resolved_printer_ip: RwLock<Option<Ipv4Addr>>,
     data_dir: PathBuf,
     persistent: RwLock<PersistentDaemonState>,
     history: Mutex<HistoryStore>,
@@ -567,12 +569,14 @@ impl CanonBackend {
     pub fn with_data_dir(config: BackendConfig, data_dir: PathBuf) -> Self {
         let persistent = PersistentDaemonState::load_from_dir(&data_dir);
         let history = HistoryStore::load_from_dir(&data_dir);
+        let initial_ip = config.printer_ip;
         let initial = TelemetrySnapshot {
-            printer_host: config.printer_ip.map(|ip| ip.to_string()),
+            printer_host: initial_ip.map(|ip| ip.to_string()),
             ..TelemetrySnapshot::default()
         };
         Self {
             config,
+            resolved_printer_ip: RwLock::new(initial_ip),
             data_dir,
             persistent: RwLock::new(persistent),
             history: Mutex::new(history),
@@ -583,6 +587,34 @@ impl CanonBackend {
             held_jobs: RwLock::new(BTreeMap::new()),
             last_wake_attempt: Mutex::new(None),
         }
+    }
+
+    /// Return the configured or most recently auto-discovered Canon printer IPv4 address.
+    pub fn active_printer_ip(&self) -> Option<Ipv4Addr> {
+        self.resolved_printer_ip
+            .read()
+            .ok()
+            .and_then(|g| *g)
+            .or(self.config.printer_ip)
+    }
+
+    fn try_rediscover_printer_ip(&self) -> Option<Ipv4Addr> {
+        if !self.config.auto_discover {
+            return self.active_printer_ip();
+        }
+        let discovered = BjnpClient::discover_on_port(self.config.bjnp_port, self.config.timeout)
+            .ok()
+            .and_then(|found| found.into_iter().find_map(|p| p.ip));
+        if let Some(ip) = discovered {
+            if let Ok(mut guard) = self.resolved_printer_ip.write() {
+                if *guard != Some(ip) {
+                    eprintln!("printmasterd: auto-discovered Canon printer at {ip}");
+                    *guard = Some(ip);
+                }
+            }
+            return Some(ip);
+        }
+        self.active_printer_ip()
     }
 
     pub fn persistent_state(&self) -> PersistentDaemonState {
@@ -693,7 +725,10 @@ impl CanonBackend {
             .map(|d| d.as_secs())
             .unwrap_or(0);
 
-        let Some(ip) = self.config.printer_ip else {
+        let Some(mut ip) = self
+            .active_printer_ip()
+            .or_else(|| self.try_rediscover_printer_ip())
+        else {
             let snap = TelemetrySnapshot {
                 updated_at_unix: now,
                 printer_host: None,
@@ -713,8 +748,9 @@ impl CanonBackend {
         };
 
         // 1. Printer telemetry via BJNP (0x0130 Device ID + 0x0120 IVEC status).
-        let bjnp = BjnpClient::with_port(ip, self.config.bjnp_port).with_timeout(self.config.timeout);
-        let (printer_reachable, printer_error, device_id, printer_status) =
+        let probe_bjnp = |target: Ipv4Addr| {
+            let bjnp = BjnpClient::with_port(target, self.config.bjnp_port)
+                .with_timeout(self.config.timeout);
             match (bjnp.get_device_id(), bjnp.get_status_raw()) {
                 (Ok(dev_id), Ok(raw_xml)) => {
                     match parse_status_response(&String::from_utf8_lossy(&raw_xml)) {
@@ -728,7 +764,22 @@ impl CanonBackend {
                     }
                 }
                 (Err(e), _) | (_, Err(e)) => (false, Some(e.to_string()), None, None),
-            };
+            }
+        };
+        let (mut printer_reachable, mut printer_error, mut device_id, mut printer_status) =
+            probe_bjnp(ip);
+        if !printer_reachable && self.config.auto_discover {
+            if let Some(new_ip) = self.try_rediscover_printer_ip() {
+                if new_ip != ip {
+                    ip = new_ip;
+                    let retry = probe_bjnp(ip);
+                    printer_reachable = retry.0;
+                    printer_error = retry.1;
+                    device_id = retry.2;
+                    printer_status = retry.3;
+                }
+            }
+        }
 
         // 2. Scanner telemetry via eSCL v2.5 HTTP.
         let escl = EsclClient::new(ip.to_string())
@@ -802,7 +853,7 @@ impl CanonBackend {
             ));
         }
 
-        let ip = self.config.printer_ip.ok_or_else(|| {
+        let ip = self.active_printer_ip().ok_or_else(|| {
             BackendApiError::unavailable("no printer IP configured for live maintenance")
         })?;
 
@@ -860,7 +911,7 @@ impl CanonBackend {
             ));
         }
 
-        let ip = self.config.printer_ip.ok_or_else(|| {
+        let ip = self.active_printer_ip().ok_or_else(|| {
             BackendApiError::unavailable("no printer IP configured for live settings")
         })?;
         let bjl = frames
@@ -956,7 +1007,7 @@ impl CanonBackend {
             ));
         }
 
-        let ip = self.config.printer_ip.ok_or_else(|| {
+        let ip = self.active_printer_ip().ok_or_else(|| {
             BackendApiError::unavailable("no scanner IP configured for live scanning")
         })?;
         let escl = EsclClient::new(ip.to_string())
@@ -1198,7 +1249,7 @@ impl CanonBackend {
             ));
         }
 
-        let ip = self.config.printer_ip.ok_or_else(|| {
+        let ip = self.active_printer_ip().ok_or_else(|| {
             BackendApiError::unavailable("no printer IP configured for live photocopy")
         })?;
         let escl = EsclClient::new(ip.to_string())
@@ -1410,7 +1461,7 @@ impl CanonBackend {
                 "daemon is running in safe dry-run mode (restart with --live to print micro-strip)",
             ));
         }
-        let ip = self.config.printer_ip.ok_or_else(|| {
+        let ip = self.active_printer_ip().ok_or_else(|| {
             BackendApiError::unavailable("no printer IP configured for Nozzle Guardian print")
         })?;
         let meta = daemon_ivec_meta(&format!("Nozzle Guardian Strip (Slot {slot})"));
@@ -1965,7 +2016,7 @@ impl CanonBackend {
         };
 
         let total_bytes = if live_send {
-            let ip = self.config.printer_ip.ok_or_else(|| {
+            let ip = self.active_printer_ip().ok_or_else(|| {
                 "live printing enabled but no printer IP is configured".to_string()
             })?;
             let meta = daemon_ivec_meta(&ticket.job_name);
@@ -2141,7 +2192,7 @@ impl CanonBackend {
             *was_loaded = false;
             return;
         }
-        let Some(ip) = self.config.printer_ip else {
+        let Some(ip) = self.active_printer_ip() else {
             return;
         };
         let escl = EsclClient::new(ip.to_string())
@@ -2329,7 +2380,7 @@ impl CanonBackend {
                 let wire_bytes = encoded.bytes.len();
 
                 if live_send {
-                    let ip = self.config.printer_ip.ok_or_else(|| {
+                    let ip = self.active_printer_ip().ok_or_else(|| {
                         "live printing enabled but no printer IP is configured".to_string()
                     })?;
                     self.send_bjraster3_live(ip, &meta, &encoded.bytes)?;
@@ -2386,7 +2437,7 @@ impl CanonBackend {
                 {
                     let wire_bytes = req.document_data.len() * copies;
                     if live_send {
-                        let ip = self.config.printer_ip.ok_or_else(|| {
+                        let ip = self.active_printer_ip().ok_or_else(|| {
                             "live printing enabled but no printer IP is configured".to_string()
                         })?;
                         let (mut session, is_sleeping) = self.open_print_session(ip, &meta)?;
@@ -2509,7 +2560,7 @@ impl CanonBackend {
                     };
 
                     let total_bytes = if live_send {
-                        let ip = self.config.printer_ip.ok_or_else(|| {
+                        let ip = self.active_printer_ip().ok_or_else(|| {
                             "live printing enabled but no printer IP is configured".to_string()
                         })?;
                         let (mut session, is_sleeping) = self.open_print_session(ip, &meta)?;
@@ -2589,7 +2640,7 @@ impl CanonBackend {
                 };
 
                 let total_bytes = if live_send {
-                    let ip = self.config.printer_ip.ok_or_else(|| {
+                    let ip = self.active_printer_ip().ok_or_else(|| {
                         "live printing enabled but no printer IP is configured".to_string()
                     })?;
                     let (mut session, is_sleeping) = self.open_print_session(ip, &meta)?;
@@ -2694,7 +2745,7 @@ impl CanonBackend {
         if !self.config.live_mode {
             return;
         }
-        let Some(ip) = self.config.printer_ip else {
+        let Some(ip) = self.active_printer_ip() else {
             return;
         };
         if let Ok(mut guard) = self.last_wake_attempt.lock() {
@@ -3682,6 +3733,7 @@ mod tests {
         let backend = CanonBackend::with_data_dir(
             BackendConfig {
                 printer_ip: None,
+                auto_discover: false,
                 bjnp_port: 8611,
                 http_port: 80,
                 timeout: Duration::from_secs(2),
@@ -3828,6 +3880,7 @@ mod tests {
         let backend = CanonBackend::with_data_dir(
             BackendConfig {
                 printer_ip: None,
+                auto_discover: false,
                 bjnp_port: 8611,
                 http_port: 80,
                 timeout: Duration::from_secs(2),
@@ -3940,6 +3993,7 @@ mod tests {
         let backend = CanonBackend::with_data_dir(
             BackendConfig {
                 printer_ip: None,
+                auto_discover: false,
                 bjnp_port: 8611,
                 http_port: 80,
                 timeout: Duration::from_secs(2),

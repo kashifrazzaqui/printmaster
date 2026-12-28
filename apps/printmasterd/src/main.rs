@@ -110,7 +110,13 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     let timeout = Duration::from_secs(cli.timeout.max(1));
 
-    let printer_ip = resolve_printer_ip(cli.printer_host.as_deref(), cli.bjnp_port, timeout);
+    let env_host = std::env::var("PRINTMASTER_HOST")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let effective_host = cli.printer_host.as_deref().or(env_host.as_deref());
+    let auto_discover = effective_host.is_none();
+    let printer_ip = resolve_printer_ip(effective_host, cli.bjnp_port, timeout);
     let advertise_host = match cli.bind {
         IpAddr::V4(v4) if v4.is_unspecified() => "127.0.0.1".to_string(),
         other => other.to_string(),
@@ -122,6 +128,7 @@ async fn main() -> Result<()> {
 
     let backend = Arc::new(CanonBackend::new(BackendConfig {
         printer_ip,
+        auto_discover,
         bjnp_port: cli.bjnp_port,
         http_port: cli.http_port,
         timeout,

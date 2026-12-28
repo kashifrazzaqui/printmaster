@@ -44,6 +44,31 @@ Fast, open-source Rust driver, IPP 2.0 / AirPrint Printer Application, smart eSC
 
 ## Quick Start
 
+### Install via Homebrew (Apple Silicon & Intel Macs)
+
+Native builds are supported on both **Apple Silicon (`arm64`)** and **Intel (`x86_64`)** Macs (as well as Linux `arm64`/`x86_64`):
+
+```bash
+# Install prebuilt binaries from the Homebrew tap (once a v* release is published)
+brew install kashifrazzaqui/tap/printmaster
+
+# Or build latest main directly from source via this repository's formula
+brew tap kashifrazzaqui/printmaster https://github.com/kashifrazzaqui/printmaster
+brew install --HEAD kashifrazzaqui/printmaster/printmaster
+
+# Start printmasterd in live mode at login (auto-discovers your MB5150 over LAN)
+brew services start printmaster
+
+# Register PrintMaster in macOS Printers & Scanners (side-by-side with Canon's queue)
+lpadmin -p Canon_MB5150_PrintMaster -E \
+  -v ipp://127.0.0.1:6310/ipp/print -m everywhere \
+  -D "Canon MAXIFY MB5150 (PrintMaster)"
+```
+
+Open the Companion Web UI at `http://127.0.0.1:6310/` (includes live ink levels, scanning, hold/preview queue, and the **Ink Dry Wait `1–5`** setting under **Device & Maintenance**).
+
+### Build from Source (`just`)
+
 All mutating CLI commands (`print`, `copy`, `maint`, `settings set`, `scan run`) and `printmasterd` default to **safe dry-run mode** until you explicitly pass `--execute` (CLI) or `--live` (daemon).
 
 Shortcut recipes are provided in [justfile](justfile) (run `just` to list all):
